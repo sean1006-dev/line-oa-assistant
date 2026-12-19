@@ -1,0 +1,51 @@
+# LINE OA 私人助理 — 架構與營運紀錄
+
+## 決策過程
+
+- 需求：使用者 要把助理裝進 LINE 隨時呼叫，含轉傳其他 LINE 訊息/圖片交代事情。
+- 三方案評估：A 中繼→Muse（有私人脈絡、延遲秒~數十秒）、B 中繼→LLM API 直答（真即時、無脈絡）、C 混合（Gemini 即時 + Muse 辦事）。使用者 選 C。
+- 模型選 Gemini Flash：原生多模態（文字/圖片/語音/檔案）、使用者 已用 Google AI Studio。實作型號 `gemini-3.5-flash-lite`（免費層額度較寬）。
+- Genspark 訂閱查證：方案 credits 只能在 Genspark 內用，Router API 另計費且主流模型限企業帳號，不能解 LINE 即時回覆。
+- 免費 vs 付費：免費層內容被 Google 用於產品改進，付費層不會。使用者 決定先免費測試、後轉付費；額度用完自動轉 Muse 佇列，不自動切付費。
+
+## 中繼程式行為規格（src/worker.js）
+
+- POST /webhook：驗簽 → 200 → 背景處理事件。
+- 白名單：`ALLOWED_USER_IDS` 或 `ALLOWED_USER_ID` 逗號分隔；SETUP_MODE/CAPTURE_MODE 擷取 ID（短開即關）。
+- 去重：`seen:<webhookEventId>` 1 天。
+- 快捷鍵：SHORTCUT_PENDING 三格（任務交辦/加行事曆/記帳）記 `pending:<userId>` 10 分鐘合併下一則；SHORTCUT_REPLIES 固定回覆（圖片分析提示、使用說明）。
+- 任務分流：`任務：/assistant:/辦事:` 前綴或關鍵字（提醒我、查信、排程、行事曆、訂位/票/房、寄信、回信、付款、刪除、取消訂閱、對帳、帳單、記帳、生活版）→ KV `task:<id>`，回覆已交 助理。
+- 媒體擱置：`hold:<userId>` 25 秒合併補充；`lastmedia:<userId>` 30 分鐘附任務。
+- 即時層：Gemini generateContent，system prompt 繁中、結論先行、英文術語括號白話、無脈絡明說、不喊單。媒體 inline 上限約 14MB（base64 膨脹），超過提示改截圖或交 助理。
+- 失敗 fallback：Gemini 錯誤 → 任務佇列 + 回覆不用重傳。
+- 助理 端點（Bearer ASSISTANT_PULL_TOKEN）：GET /tasks、GET /media/<id>、POST /tasks/complete（推播後刪）。
+- GET /health：只回布林狀態，不洩漏金鑰。
+- 回覆切段：4,500 字、最多 5 則。
+
+## 測試（node --test，14 項全過）
+
+任務分類、切段、驗簽、401、空事件 200、health 不洩漏、佇列授權、媒體時效、任務附媒體+reply 逾時改 push、media 代理、Gemini 429 轉佇列、快捷鍵待補合併、使用說明固定回覆、圖片擱置補文字合併單一請求。
+
+## 驗收紀錄
+
+- 文字即時回覆 ✓、轉傳圖片 ✓、「任務：」佇列推播 ✓、第二白名單使用者任務（圖片卡路里估算）✓
+- 圖文選單 6 格啟用，快捷鍵合併修正部署 ✓，第三格由「提醒我」改「加行事曆」（Google 行事曆）✓
+- OA 頭像更換 ✓（基本檔案圖片有約 1 小時編輯冷卻）
+- 媒體 25 秒擱置合併部署 ✓
+- 首件行事曆任務建立成功（全天活動+地點）
+
+## 待辦
+
+- Gemini 免費→付費切換（測試滿意後：開 billing、設月預算上限、必要時換 key 更新 Secret）
+- 第二白名單使用者身分未記錄（使用者未說明，不猜測關係）
+
+## 檔案地圖
+
+- `~/workspace/line-assistant/src/worker.js` 中繼程式（權威版本）
+- `~/workspace/line-assistant/test/worker.test.js` 測試
+- `~/workspace/line-assistant/assets/rich-menu.png` 圖文選單圖（2500x1686，莫蘭迪色）
+- `~/workspace/line-assistant/assets/oa-avatar.jpg` OA 頭像
+- `~/workspace/line-assistant/.deploy-state.json` 部署狀態+白名單+pull token（600，勿外洩）
+- `~/workspace/your_files/LINE官方帳號串接_架構與成本評估.md` 方案評估
+- `~/workspace/your_files/LINE私人助理_混合版建置計畫.md` 建置計畫
+- hook `line-task-queue`（~/hooks/）佇列偵測

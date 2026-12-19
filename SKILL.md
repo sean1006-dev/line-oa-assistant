@@ -1,0 +1,67 @@
+---
+name: line-oa-assistant
+description: 建置與維護 LINE 官方帳號私人助理（混合版）：LINE OA + Cloudflare Worker 中繼 + Gemini 即時層 + Muse 辦事佇列。涵蓋帳號申請、Messaging API、Worker 部署、白名單、圖文選單快捷鍵、媒體合併、佇列偵測 hook、驗收與故障排除。使用者要建 LINE 聊天室助理、改中繼程式、加白名單、改圖文選單或查佇列時使用。
+---
+
+# LINE OA 私人助理（混合版）建置與維護
+
+實作完成並驗收通過的整理。交給下一個 Muse AI 接手維護或重建同型系統時，先讀本檔，再讀 `references/architecture-and-ops.md`。
+
+## 一句話架構
+
+LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分流）→
+- 即時層：Gemini Flash 直接回覆（文字／圖片／語音／檔案，秒回，無私人脈絡）
+- 辦事層：寫入 Worker KV 佇列，Muse 用背景 hook 偵測新任務、處理後推播回 LINE
+
+為什麼混合：Muse 沒有外部程式可呼叫的入口，Worker 無法主動推播給 Muse；即時回覆必須靠外部 LLM API，辦事（查信、行事曆、記帳）才回 Muse 拉佇列。
+
+## 現行實例（維護時用，識別資訊在部署紀錄）
+
+- OA：Messaging API channel 已建立（帳號 ID 與 Channel ID 存在部署紀錄與後台，不寫進技能包）
+- Worker：`line-assistant`（URL 存在部署紀錄），/health 查狀態
+- 程式碼：`~/workspace/line-assistant/`（src/worker.js、test/worker.test.js、assets/ 圖文選單圖與 OA 頭像）
+- 部署狀態與白名單 ID：`~/workspace/line-assistant/.deploy-state.json`（權限 600，含 assistant_pull_token，永不外洩、不進記憶、不進技能包）
+- 佇列偵測：hook `line-task-queue`，每 60 秒查佇列（不吃 LLM token），有新任務才喚醒 Muse
+- 圖文選單「助理 快捷鍵」6 格：任務交辦／查信提醒／加行事曆／記帳／圖片分析／使用說明
+- Gemini：`gemini-3.5-flash-lite`，免費層測試中；使用者決定測試後轉付費（免費層內容會被 Google 用於產品改進，付費層不會；額度用完自動轉 Muse 佇列，不自動切付費）
+
+## 從零建置步驟
+
+1. **先確認需求**：私人助理還是對外客服？私人助理務必白名單（只認使用者 LINE user ID），敏感動作（寄信／付款／刪除）不在 LINE 執行，回主聊天核准。
+2. **LINE OA**：manager.line.biz 建 OA → 啟用 Messaging API（developers.line.biz 建 channel）→ 取得 Channel secret 與 long-lived Channel access token。OA 後台回應設定：關「加入好友的歡迎訊息」與「自動回應訊息」，開 Webhook。金鑰由使用者本人貼入 Worker Secret，AI 永不讀值、不記錄。
+3. **Cloudflare**：免費帳號即可（Workers 免費 10 萬請求/日）。建 Worker、KV namespace 綁定名 `TASKS`。
+4. **Gemini API key**：Google AI Studio 建專案與 key。先講清免費/付費層資料使用差異再讓使用者選；訂閱方案（如 Genspark、ChatGPT Plus）不能抵 API 費用，API 一律另計 token。
+5. **部署中繼程式**：用本技能包同目錄的參考實作（`~/workspace/line-assistant/src/worker.js` 為準）。Secrets：`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`、`GEMINI_API_KEY`、`ASSISTANT_PULL_TOKEN`（Muse 拉佇列用，自行產生存 .deploy-state.json）。Variables：`GEMINI_MODEL`、`SETUP_MODE=1`（首次）、`ALLOWED_USER_ID=`（先空）。
+6. **Webhook**：LINE Developers Console 填 `https://<worker>/webhook`，按 Verify。401 = Channel secret 貼錯（32 字元那串，不是長 token），重新複製貼上。
+7. **白名單擷取**：SETUP_MODE=1 時使用者傳訊息會收到自己的 user ID → 填入 `ALLOWED_USER_ID`、`SETUP_MODE=0`、部署、查 /health 全綠。加第二人：暫開 `CAPTURE_MODE=1`，對方傳訊息收到自己 ID，加入逗號分隔名單後立刻關 CAPTURE_MODE（開著時任何陌生人都會收到自己的 ID 回覆）。
+8. **佇列偵測 hook**：腳本每 60 秒 GET /tasks（Bearer ASSISTANT_PULL_TOKEN，從 .deploy-state.json 讀），只對新任務 ID wake；dry-run 不可寫 seen 狀態（會吃掉偵測）。Worker instruction：逐則處理、POST /tasks/complete 推播結果、敏感動作標 ASK 回主聊天。
+9. **圖文選單**：OA Manager 建 3x2 大圖選單（2500x1686），每格動作「傳送文字訊息」。注意半成品快捷鍵陷阱（見下）。
+10. **驗收**：文字即時回覆、轉傳圖片、圖片+補文字合併、「任務：…」進佇列推播回覆、白名單外不回覆。四項全過才算完成。
+
+## 關鍵設計與陷阱（實測踩過）
+
+- **半成品快捷鍵斷開**：圖文選單格子送「任務：記帳（我接著補金額）」這類半成品，若直接進佇列，下一則補充會被即時層接走。解法：中繼先記待補意圖（KV `pending:<userId>`，10 分鐘），下一則合併成完整任務；下一則本身是完整「任務：…」則作廢待補。「使用說明」用固定回覆，不經 Gemini（它不知道實際用法會編）。
+- **媒體不能同發**：LINE 圖片+文字/語音無法同時送，分開發會各答一次。解法：媒體先擱置 25 秒（`hold:<userId>`），期間補的文字/語音/任務合併成一則；沒補才單獨分析。代價是單傳圖片回覆慢 25 秒。
+- **Reply token 約 1 分鐘失效**：看圖/聽語音可能逾時，reply 失敗自動改 push（計推播額度；回覆免費）。台灣方案（2026-11 起，稅外，建置前查後台現價）：輕用量 NT$0/200 則推播、中 NT$1,000/3,000、高 NT$1,400/6,000。
+- **驗簽用原始 body**：HMAC-SHA256 比對 `x-line-signature`，不可先 parse 再序列化。Webhook 先回 200 再背景處理（LINE 要求 2 秒內）。
+- **去重**：KV 記 webhookEventId（1 天 TTL），LINE 會重送。
+- **媒體附任務**：先傳媒體、30 分鐘內傳「任務：…」自動附上（`lastmedia:<userId>`），Muse 用 GET /media/<messageId> 取原檔（LINE 內容只能用 channel token 抓，Muse 不直接持有）。
+- **即時層失敗不丟訊息**：Gemini 429/異常時原文自動轉 Muse 佇列並回覆「不用重傳」。
+- **部署路徑**：Wrangler CLI 的 OAuth 導向 localhost，在 Muse VM 不可行；Cloudflare API token 路線實測認證失敗（400 Invalid format for Authorization header，原因未明）。可行路徑是 Cloudflare 後台 Edit code 貼上/插入程式後 Deploy。使用者 Chrome 若有擴充干擾頁面控制，改用雲端瀏覽器。
+- **改程式流程**：先改本機 `src/worker.js` + 跑 `node --test` 全過，再到後台做對應插入/取代，Deploy 後查 /health。後台編輯器可能把 export 前綴或單行 if 寫法改掉，插入位置以函式名為準。
+- **OA 頭像**：基本檔案圖片有編輯冷卻（實測下次可更新約 1 小時後），換之前先裁正方形置中主體。
+
+## 安全邊界（不可放寬）
+
+- 白名單外不回、不處理（CAPTURE_MODE 除外且短開即關）。
+- 金鑰只進 Worker Secret / Secure Vault，使用者本人貼上；AI 不讀、不記、不轉述值。
+- 寄信、付款、刪除、對外發訊息不在 LINE 執行，回主聊天經使用者核准。
+- 即時層 prompt 明說無私人脈絡、查不到就講、禁止編造與喊單。
+- 免費層測試期間提醒使用者：轉傳內容會進 Google 產品改進，敏感內容先別傳。
+
+## 維護速查
+
+- 查狀態：GET /health（whitelistSet/setupMode/queueBound/geminiConfigured 全 true 才正常；剛部署可能短暫全 false，是傳播延遲，先查變數清單再判斷）
+- 拉佇列：GET /tasks（Bearer）；完成：POST /tasks/complete {id,text}（先推播成功才刪任務）
+- 取附檔：GET /media/<messageId>（Bearer）
+- 改白名單/選單/程式：照上面流程，改完驗 /health 並實際傳一則測試

@@ -1,0 +1,4 @@
+.deploy-state.json
+*.env
+.env*
+node_modules/

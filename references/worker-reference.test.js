@@ -1,0 +1,255 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import worker, { classifyTask, chunkText, verifyLineSignature, isRecentMedia, MAX_INLINE_BYTES } from "../src/worker.js";
+
+test("classifyTask: 辦事關鍵字與前綴", () => {
+  assert.equal(classifyTask("任務：幫我看今天的信"), true);
+  assert.equal(classifyTask("助理: 提醒我明天繳費"), true);
+  assert.equal(classifyTask("幫我查信有沒有帳單"), true);
+  assert.equal(classifyTask("這張圖在說什麼"), false);
+  assert.equal(classifyTask(""), false);
+});
+
+test("chunkText: 長文切段且不超過 5 則", () => {
+  assert.deepEqual(chunkText("短句"), ["短句"]);
+  const chunks = chunkText("字".repeat(30000));
+  assert.equal(chunks.length, 5);
+  assert.ok(chunks.every((c) => c.length <= 4500));
+  assert.ok(chunks[4].endsWith("（後段省略）"));
+});
+
+test("verifyLineSignature: 正確簽章通過、竄改拒絕", async () => {
+  const body = JSON.stringify({ events: [] });
+  const secret = "test-secret-not-real";
+  const sig = createHmac("sha256", secret).update(body).digest("base64");
+  assert.equal(await verifyLineSignature(body, sig, secret), true);
+  assert.equal(await verifyLineSignature(body + " ", sig, secret), false);
+  assert.equal(await verifyLineSignature(body, sig, "wrong"), false);
+  assert.equal(await verifyLineSignature(body, null, secret), false);
+});
+
+function fakeCtx() {
+  const pending = [];
+  return { waitUntil: (p) => pending.push(p), pending };
+}
+
+test("webhook: 簽章錯誤回 401，不處理事件", async () => {
+  const req = new Request("https://example.test/webhook", {
+    method: "POST",
+    headers: { "x-line-signature": "bad" },
+    body: JSON.stringify({ events: [{ type: "message" }] }),
+  });
+  const res = await worker.fetch(req, { LINE_CHANNEL_SECRET: "s" }, fakeCtx());
+  assert.equal(res.status, 401);
+});
+
+test("webhook: 空事件（LINE 驗證 URL 用）回 200", async () => {
+  const body = JSON.stringify({ destination: "Uxxx", events: [] });
+  const sig = createHmac("sha256", "s").update(body).digest("base64");
+  const req = new Request("https://example.test/webhook", {
+    method: "POST",
+    headers: { "x-line-signature": sig },
+    body,
+  });
+  const res = await worker.fetch(req, { LINE_CHANNEL_SECRET: "s" }, fakeCtx());
+  assert.equal(res.status, 200);
+});
+
+test("health: 只報設定狀態，不洩漏金鑰", async () => {
+  const res = await worker.fetch(new Request("https://example.test/health"), {}, fakeCtx());
+  const json = await res.json();
+  assert.equal(json.ok, true);
+  assert.equal(json.whitelistSet, false);
+  assert.equal(json.geminiConfigured, false);
+});
+
+test("tasks: 無授權回 401", async () => {
+  const res = await worker.fetch(
+    new Request("https://example.test/tasks"),
+    { ASSISTANT_PULL_TOKEN: "pull-token-test" },
+    fakeCtx(),
+  );
+  assert.equal(res.status, 401);
+});
+
+test("isRecentMedia: 30 分鐘內才附上", () => {
+  const now = Date.parse("2026-12-19T12:00:00Z");
+  assert.equal(isRecentMedia({ messageId: "1", receivedAt: "2026-12-19T11:45:00Z" }, now), true);
+  assert.equal(isRecentMedia({ messageId: "1", receivedAt: "2026-12-19T11:00:00Z" }, now), false);
+  assert.equal(isRecentMedia(null, now), false);
+  assert.equal(MAX_INLINE_BYTES, 14 * 1024 * 1024);
+});
+
+function fakeKV() {
+  const map = new Map();
+  return {
+    map,
+    get: async (k) => map.get(k) ?? null,
+    put: async (k, v) => map.set(k, v),
+    delete: async (k) => map.delete(k),
+    list: async ({ prefix }) => ({ keys: [...map.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })) }),
+  };
+}
+
+test("任務附媒體 + reply 逾時改 push", async () => {
+  const kv = fakeKV();
+  await kv.put("lastmedia:U1", JSON.stringify({ messageId: "img1", type: "image", receivedAt: new Date().toISOString() }));
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: JSON.parse(opts.body) });
+    if (String(url).includes("/message/reply")) return new Response("invalid reply token", { status: 400 });
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    const body = JSON.stringify({ events: [{
+      type: "message", webhookEventId: "ev1", replyToken: "rt",
+      source: { userId: "U1" }, message: { id: "m1", type: "text", text: "任務：把這張圖的期限建提醒" },
+    }] });
+    const sig = createHmac("sha256", "s").update(body).digest("base64");
+    const ctx = fakeCtx();
+    const res = await worker.fetch(new Request("https://example.test/webhook", {
+      method: "POST", headers: { "x-line-signature": sig }, body,
+    }), { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv }, ctx);
+    assert.equal(res.status, 200);
+    await Promise.all(ctx.pending);
+  } finally { globalThis.fetch = origFetch; }
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  const task = JSON.parse(kv.map.get(taskKey));
+  assert.equal(task.attachedMedia.messageId, "img1");
+  assert.equal(kv.map.has("lastmedia:U1"), false);
+  assert.ok(calls.some((c) => c.url.includes("/message/push")), "reply 失敗應改 push");
+  assert.ok(calls.at(-1).body.messages[0].text.includes("已附上你剛才傳的圖片"));
+});
+
+test("media 端點: 無授權 401，有授權代理 LINE 內容", async () => {
+  const env = { ASSISTANT_PULL_TOKEN: "pull-token-test", LINE_CHANNEL_ACCESS_TOKEN: "t" };
+  const noAuth = await worker.fetch(new Request("https://example.test/media/img1"), env, fakeCtx());
+  assert.equal(noAuth.status, 401);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("fake-bytes", { status: 200, headers: { "content-type": "image/jpeg" } });
+  try {
+    const res = await worker.fetch(new Request("https://example.test/media/img1", {
+      headers: { authorization: "Bearer pull-token-test" },
+    }), env, fakeCtx());
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/jpeg");
+    assert.equal(await res.text(), "fake-bytes");
+  } finally { globalThis.fetch = origFetch; }
+});
+
+test("Gemini 429 額度用完: 自動轉 助理 佇列，不丟訊息", async () => {
+  const kv = fakeKV();
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: opts?.body ? JSON.parse(opts.body) : null });
+    if (String(url).includes("generativelanguage.googleapis.com")) {
+      return new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED" } }), { status: 429 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    const body = JSON.stringify({ events: [{
+      type: "message", webhookEventId: "ev429", replyToken: "rt",
+      source: { userId: "U1" }, message: { id: "m429", type: "text", text: "這段轉傳訊息在說什麼" },
+    }] });
+    const sig = createHmac("sha256", "s").update(body).digest("base64");
+    const ctx = fakeCtx();
+    const res = await worker.fetch(new Request("https://example.test/webhook", {
+      method: "POST", headers: { "x-line-signature": sig }, body,
+    }), {
+      LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1",
+      TASKS: kv, GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-test",
+    }, ctx);
+    assert.equal(res.status, 200);
+    await Promise.all(ctx.pending);
+  } finally { globalThis.fetch = origFetch; }
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  assert.ok(taskKey, "應建立 助理 佇列任務");
+  const task = JSON.parse(kv.map.get(taskKey));
+  assert.equal(task.fallbackFrom, "gemini");
+  assert.ok(task.text.includes("這段轉傳訊息在說什麼"));
+  const reply = calls.find((c) => c.url.includes("/message/reply"));
+  assert.ok(reply.body.messages[0].text.includes("不用重傳"));
+});
+
+async function sendLineEvent(kv, calls, eventId, message) {
+  const body = JSON.stringify({ events: [{
+    type: "message", webhookEventId: eventId, replyToken: "rt",
+    source: { userId: "U1" }, message,
+  }] });
+  const sig = createHmac("sha256", "s").update(body).digest("base64");
+  const ctx = fakeCtx();
+  const res = await worker.fetch(new Request("https://example.test/webhook", {
+    method: "POST", headers: { "x-line-signature": sig }, body,
+  }), { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv }, ctx);
+  assert.equal(res.status, 200);
+  await Promise.all(ctx.pending);
+}
+
+test("圖文選單半成品快捷鍵: 先記待補、下一則合併成完整任務", async () => {
+  const kv = fakeKV();
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: JSON.parse(opts.body) });
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    await sendLineEvent(kv, calls, "ev-s1", { id: "s1", type: "text", text: "任務：記帳（我接著補金額與項目）" });
+    assert.equal([...kv.map.keys()].some((k) => k.startsWith("task:")), false, "半成品不應進佇列");
+    assert.ok(calls.at(-1).body.messages[0].text.includes("金額與項目"));
+    await sendLineEvent(kv, calls, "ev-s2", { id: "s2", type: "text", text: "午餐 180" });
+  } finally { globalThis.fetch = origFetch; }
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  assert.equal(JSON.parse(kv.map.get(taskKey)).text, "記帳：午餐 180");
+  assert.equal(kv.map.has("pending:U1"), false);
+});
+
+test("圖文選單使用說明: 固定回覆，不經 Gemini、不進佇列", async () => {
+  const kv = fakeKV();
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: JSON.parse(opts.body) });
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    await sendLineEvent(kv, calls, "ev-help", { id: "h1", type: "text", text: "使用說明" });
+  } finally { globalThis.fetch = origFetch; }
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.includes("/message/reply"));
+  assert.ok(calls[0].body.messages[0].text.includes("任務："));
+  assert.equal([...kv.map.keys()].some((k) => k.startsWith("task:")), false);
+});
+
+test("圖片先擱置、補文字合併成一則 Gemini 請求", async () => {
+  const kv = fakeKV();
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: opts?.body ? JSON.parse(opts.body) : null });
+    if (String(url).includes("api-data.line.me")) return new Response("imgbytes", { status: 200, headers: { "content-type": "image/jpeg" } });
+    if (String(url).includes("generativelanguage")) return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "合併回答" }] } }] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  };
+  const env = { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv, GEMINI_API_KEY: "k", GEMINI_MODEL: "m", MEDIA_HOLD_MS: 300 };
+  async function send(id, message) {
+    const body = JSON.stringify({ events: [{ type: "message", webhookEventId: id, replyToken: "rt", source: { userId: "U1" }, message }] });
+    const sig = createHmac("sha256", "s").update(body).digest("base64");
+    const ctx = fakeCtx();
+    await worker.fetch(new Request("https://example.test/webhook", { method: "POST", headers: { "x-line-signature": sig }, body }), env, ctx);
+    return Promise.all(ctx.pending);
+  }
+  try {
+    const p1 = send("ev-img", { id: "img9", type: "image" });
+    await new Promise((r) => setTimeout(r, 50));
+    const p2 = send("ev-txt", { id: "txt9", type: "text", text: "這張圖的期限是什麼" });
+    await Promise.all([p1, p2]);
+  } finally { globalThis.fetch = origFetch; }
+  const gem = calls.filter((c) => c.url.includes("generativelanguage"));
+  assert.equal(gem.length, 1, "只應送一次合併請求");
+  assert.ok(JSON.stringify(gem[0].body).includes("這張圖的期限是什麼"));
+});
