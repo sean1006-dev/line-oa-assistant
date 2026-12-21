@@ -27,16 +27,16 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 
 ## 從零建置步驟
 
-1. **先確認需求**：私人助理還是對外客服？私人助理務必白名單（只認使用者 LINE user ID），敏感動作（寄信／付款／刪除）不在 LINE 執行，回主聊天核准。
+1. **先確認需求**：私人助理還是對外客服？私人助理務必白名單（只認使用者 LINE user ID），核准分兩層（2026-12-20 定案）：低風險動作預先授權直接執行（查信整理、記帳、提醒、加行事曆、生活版查詢/新增、圖片分析、促銷信移垃圾桶）；敏感動作（寄信給他人／付款／刪除非促銷資料／對外發訊息／取消訂閱／訂位訂票）在 LINE 跳核准按鈕（核准執行／不要執行）。LINE 核准只免助理這一層，Muse app 工具核准卡仍可能跳出，每類第一次選「一律允許」後才只在 LINE 核准。
 2. **LINE OA**：manager.line.biz 建 OA → 啟用 Messaging API（developers.line.biz 建 channel）→ 取得 Channel secret 與 long-lived Channel access token。OA 後台回應設定：關「加入好友的歡迎訊息」與「自動回應訊息」，開 Webhook。金鑰由使用者本人貼入 Worker Secret，AI 永不讀值、不記錄。
 3. **Cloudflare**：免費帳號即可（Workers 免費 10 萬請求/日）。建 Worker、KV namespace 綁定名 `TASKS`。
 4. **Gemini API key**：Google AI Studio 建專案與 key。先講清免費/付費層資料使用差異再讓使用者選；訂閱方案（如 Genspark、ChatGPT Plus）不能抵 API 費用，API 一律另計 token。
 5. **部署中繼程式**：用本技能包同目錄的參考實作（`~/workspace/line-assistant/src/worker.js` 為準）。Secrets：`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`、`GEMINI_API_KEY`、`ASSISTANT_PULL_TOKEN`（Muse 拉佇列用，自行產生存 .deploy-state.json）。Variables：`GEMINI_MODEL`、`SETUP_MODE=1`（首次）、`ALLOWED_USER_ID=`（先空）。
 6. **Webhook**：LINE Developers Console 填 `https://<worker>/webhook`，按 Verify。401 = Channel secret 貼錯（32 字元那串，不是長 token），重新複製貼上。
 7. **白名單擷取**：SETUP_MODE=1 時使用者傳訊息會收到自己的 user ID → 填入 `ALLOWED_USER_ID`、`SETUP_MODE=0`、部署、查 /health 全綠。加第二人：暫開 `CAPTURE_MODE=1`，對方傳訊息收到自己 ID，加入逗號分隔名單後立刻關 CAPTURE_MODE（開著時任何陌生人都會收到自己的 ID 回覆）。
-8. **佇列偵測 hook**：腳本每 60 秒 GET /tasks（Bearer ASSISTANT_PULL_TOKEN，從 .deploy-state.json 讀），只對新任務 ID wake；dry-run 不可寫 seen 狀態（會吃掉偵測）。Worker instruction：逐則處理、POST /tasks/complete 推播結果、敏感動作標 ASK 回主聊天。
+8. **佇列偵測 hook**：腳本每 60 秒 GET /tasks（Bearer ASSISTANT_PULL_TOKEN，從 .deploy-state.json 讀），只對新任務 ID wake；dry-run 不可寫 seen 狀態（會吃掉偵測）。Worker instruction：逐則處理、先 POST /tasks/status 推「處理中」、完成 POST /tasks/complete 推播結果、敏感動作 POST /tasks/approval 推 LINE 核准按鈕等使用者點選。看門狗：pending/approved 任務逾 3 分鐘未結案（以 decidedAt 或 receivedAt 起算、每狀態各推一次），偵測腳本本身直接 POST /tasks/status 推「可能卡在 app 核准卡，請回 app 點」，不靠 agent 自覺（卡卡時 agent 本身被擋、提示發不出，2026-12-20 實測）。
 9. **圖文選單**：OA Manager 建 3x2 大圖選單（2500x1686），每格動作「傳送文字訊息」。注意半成品快捷鍵陷阱（見下）。
-10. **驗收**：文字即時回覆、轉傳圖片、圖片+補文字合併、「任務：…」進佇列推播回覆、白名單外不回覆。四項全過才算完成。
+10. **驗收**：文字即時回覆、轉傳圖片、圖片+補文字合併、「任務：…」進佇列推播回覆、白名單外不回覆、需核准動作在 LINE 跳按鈕且點核准後執行、任務卡住逾 3 分鐘 LINE 收到看門狗提示。全過才算完成；若測試動作已選「一律允許」而未跳 app 卡，看門狗不算驗證通過。
 
 ## 關鍵設計與陷阱（實測踩過）
 
@@ -55,13 +55,13 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 
 - 白名單外不回、不處理（CAPTURE_MODE 除外且短開即關）。
 - 金鑰只進 Worker Secret / Secure Vault，使用者本人貼上；AI 不讀、不記、不轉述值。
-- 寄信、付款、刪除、對外發訊息不在 LINE 執行，回主聊天經使用者核准。
+- 寄信給他人、付款、刪除非促銷資料、對外發訊息、取消訂閱、訂位訂票：先在 LINE 跳核准按鈕，使用者點核准才執行；預先授權清單內的低風險動作免核准。兩層核准與看門狗見建置步驟 1、8。
 - 即時層 prompt 明說無私人脈絡、查不到就講、禁止編造與喊單。
 - 免費層測試期間提醒使用者：轉傳內容會進 Google 產品改進，敏感內容先別傳。
 
 ## 維護速查
 
 - 查狀態：GET /health（whitelistSet/setupMode/queueBound/geminiConfigured 全 true 才正常；剛部署可能短暫全 false，是傳播延遲，先查變數清單再判斷）
-- 拉佇列：GET /tasks（Bearer）；完成：POST /tasks/complete {id,text}（先推播成功才刪任務）
+- 拉佇列：GET /tasks（Bearer）；進度：POST /tasks/status {id,text}；核准：POST /tasks/approval {id,summary}；完成：POST /tasks/complete {id,text}（先推播成功才刪任務）
 - 取附檔：GET /media/<messageId>（Bearer）
 - 改白名單/選單/程式：照上面流程，改完驗 /health 並實際傳一則測試

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import worker, { classifyTask, chunkText, verifyLineSignature, isRecentMedia, MAX_INLINE_BYTES } from "../src/worker.js";
+import worker, { classifyTask, chunkText, verifyLineSignature, isRecentMedia, MAX_INLINE_BYTES } from "./worker-reference.js";
 
 test("classifyTask: 辦事關鍵字與前綴", () => {
   assert.equal(classifyTask("任務：幫我看今天的信"), true);
@@ -252,4 +252,28 @@ test("圖片先擱置、補文字合併成一則 Gemini 請求", async () => {
   const gem = calls.filter((c) => c.url.includes("generativelanguage"));
   assert.equal(gem.length, 1, "只應送一次合併請求");
   assert.ok(JSON.stringify(gem[0].body).includes("這張圖的期限是什麼"));
+});
+
+test("核准按鈕: approval 推 confirm 模板，postback 寫回 approved", async () => {
+  const kv = fakeKV();
+  await kv.put("task:t1", JSON.stringify({ id: "t1", userId: "U1", text: "任務：寄信", status: "pending", receivedAt: new Date().toISOString() }));
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { calls.push({ url: String(url), body: JSON.parse(opts.body) }); return new Response("{}", { status: 200 }); };
+  try {
+    const env = { TASKS: kv, ASSISTANT_PULL_TOKEN: "tok", LINE_CHANNEL_ACCESS_TOKEN: "lt", LINE_CHANNEL_SECRET: "s", ALLOWED_USER_ID: "U1" };
+    const res = await worker.fetch(new Request("https://example.test/tasks/approval", {
+      method: "POST", headers: { authorization: "Bearer tok", "content-type": "application/json" },
+      body: JSON.stringify({ id: "t1", summary: "寄信給 a@b.com" }),
+    }), env, fakeCtx());
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(await kv.get("task:t1")).status, "awaiting_approval");
+    assert.equal(calls[0].body.messages[0].template.type, "confirm");
+    const body = JSON.stringify({ events: [{ type: "postback", replyToken: "rt", source: { userId: "U1" }, postback: { data: "approve:t1" } }] });
+    const sig = createHmac("sha256", "s").update(body).digest("base64");
+    const ctx = fakeCtx();
+    await worker.fetch(new Request("https://example.test/webhook", { method: "POST", headers: { "x-line-signature": sig }, body }), env, ctx);
+    await Promise.all(ctx.pending);
+    assert.equal(JSON.parse(await kv.get("task:t1")).status, "approved");
+  } finally { globalThis.fetch = origFetch; }
 });

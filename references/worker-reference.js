@@ -1,6 +1,6 @@
-// LINE 私人助理中繼（Cloudflare Worker）— 2026-12-19 預建，未部署、無任何金鑰。
+// LINE 私人助理中繼（Cloudflare Worker）— 參考實作，無任何金鑰。
 // 設計：Gemini 即時答（文字／圖片／語音／檔案）；辦事類寫入 KV 佇列，助理 拉取處理後 push 回 LINE。
-// 安全邊界：白名單外不回、不處理；敏感操作（寄信／付款／刪除）不在 LINE 執行，佇列任務回主聊天核准。
+// 安全邊界：白名單外不回、不處理；敏感操作（寄信／付款／刪除）先在 LINE 跳核准按鈕，使用者點核准才執行。
 
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
@@ -56,7 +56,7 @@ export const SHORTCUT_REPLIES = {
     "・轉傳其他 LINE 的訊息或圖片：即時整理對方要什麼、有無期限。",
     "・辦事用「任務：」開頭（或點圖文選單）：進 助理 佇列，處理完推播回這裡。",
     "・先傳圖片、30 分鐘內再傳「任務：…」：圖片自動附進任務。",
-    "・寄信、付款、刪除這類動作不在 LINE 執行，會回主聊天請 使用者 核准。",
+    "・寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。",
   ].join("\n"),
 };
 export const PENDING_TTL_SECONDS = 600;
@@ -188,12 +188,29 @@ async function askGemini(env, parts) {
 }
 
 async function handleEvent(env, event) {
-  if (event.type !== "message") return;
   const userId = event.source?.userId;
-  const msg = event.message ?? {};
-
   const allowedIds = String(env.ALLOWED_USER_IDS || env.ALLOWED_USER_ID || "")
     .split(",").map((s) => s.trim()).filter(Boolean);
+  // 核准按鈕（2026-12-20）：助理 需核准時推 confirm 模板，使用者 在 LINE 點核准/拒絕，
+  // postback 寫回任務 status，hook 偵測 status 變化喚醒 助理 續辦，不必回主聊天。
+  if (event.type === "postback") {
+    if (!allowedIds.includes(userId) || !env.TASKS) return;
+    const data = event.postback?.data || "";
+    const m = data.match(/^(approve|reject):(.+)$/);
+    if (!m) return;
+    const raw = await env.TASKS.get(`task:${m[2]}`);
+    if (!raw) { await sendText(env, event.replyToken, userId, "這件任務已不存在（可能已完成）。"); return; }
+    const task = JSON.parse(raw);
+    if (task.userId !== userId) return;
+    task.status = m[1] === "approve" ? "approved" : "rejected";
+    task.decidedAt = new Date().toISOString();
+    await env.TASKS.put(`task:${m[2]}`, JSON.stringify(task));
+    await sendText(env, event.replyToken, userId,
+      m[1] === "approve" ? "已核准，助理 接著執行，完成推播回這裡。" : "已拒絕，這件不執行。");
+    return;
+  }
+  if (event.type !== "message") return;
+  const msg = event.message ?? {};
   // 首次設定模式：只在 使用者 明確開啟 SETUP_MODE=1 的短時間內，用來取得他的 user ID 設白名單，取得後立即關閉。
   if (env.SETUP_MODE === "1" && allowedIds.length === 0) {
     await replyText(env, event.replyToken, `設定模式：你的 LINE user ID 是 ${userId}\n把這串交給 助理 設白名單後，請關閉 SETUP_MODE。`);
@@ -259,7 +276,7 @@ async function handleEvent(env, event) {
           id, userId, text: taskText, messageId: msg.id, attachedMedia,
           receivedAt: new Date().toISOString(), status: "pending",
         }));
-        await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會回主聊天請你核准，不在 LINE 直接執行。");
+        await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
         return;
       }
     }
@@ -286,7 +303,7 @@ async function handleEvent(env, event) {
       const mediaNote = attachedMedia
         ? `已附上你剛才傳的${{ image: "圖片", audio: "語音", video: "影片", file: "檔案" }[attachedMedia.type] || "媒體"}。`
         : "";
-      await sendText(env, event.replyToken, userId, `已交 助理 處理，完成後推播回這裡。${mediaNote}寄信、付款、刪除這類動作會回主聊天請你核准，不在 LINE 直接執行。`);
+      await sendText(env, event.replyToken, userId, `已交 助理 處理，完成後推播回這裡。${mediaNote}寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。`);
       return;
     }
 
@@ -393,7 +410,7 @@ async function handleEvent(env, event) {
   }
 }
 
-function require助理Auth(request, env) {
+function requireAssistantAuth(request, env) {
   const auth = request.headers.get("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   return timingSafeEqual(token, env.ASSISTANT_PULL_TOKEN || "");
@@ -428,7 +445,7 @@ export default {
 
     // 助理 拉取／完成任務（需 ASSISTANT_PULL_TOKEN；此 token 只給 助理，不進 LINE）
     if (url.pathname === "/tasks" && request.method === "GET") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ tasks: [], queueBound: false });
       const list = await env.TASKS.list({ prefix: "task:" });
       const tasks = [];
@@ -442,7 +459,7 @@ export default {
 
     // 助理 取任務附的媒體原檔（需 ASSISTANT_PULL_TOKEN；LINE 內容只能用 channel token 抓，助理 不直接持有）
     if (url.pathname.startsWith("/media/") && request.method === "GET") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       const messageId = decodeURIComponent(url.pathname.slice("/media/".length));
       if (!/^[A-Za-z0-9_-]+$/.test(messageId)) return new Response("bad id", { status: 400 });
       const res = await fetch(LINE_CONTENT_URL(messageId), {
@@ -454,8 +471,50 @@ export default {
       });
     }
 
+    // 助理 請求 LINE 內核准：推 confirm 模板（核准/拒絕按鈕），任務 status 改 awaiting_approval。
+    if (url.pathname === "/tasks/approval" && request.method === "POST") {
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
+      const { id, summary } = await request.json().catch(() => ({}));
+      if (!id || !summary) return Response.json({ ok: false, error: "id and summary required" }, { status: 400 });
+      const raw = await env.TASKS.get(`task:${id}`);
+      if (!raw) return Response.json({ ok: false, error: "task not found" }, { status: 404 });
+      const task = JSON.parse(raw);
+      task.status = "awaiting_approval";
+      task.approvalSummary = String(summary).slice(0, 500);
+      await env.TASKS.put(`task:${id}`, JSON.stringify(task));
+      await linePost(LINE_PUSH_URL, env.LINE_CHANNEL_ACCESS_TOKEN, {
+        to: task.userId,
+        messages: [{
+          type: "template", altText: `需要核准：${task.approvalSummary}`,
+          template: {
+            type: "confirm",
+            text: `需要你核准：\n${task.approvalSummary}`.slice(0, 240),
+            actions: [
+              { type: "postback", label: "核准執行", data: `approve:${id}`, displayText: "核准執行" },
+              { type: "postback", label: "不要執行", data: `reject:${id}`, displayText: "不要執行" },
+            ],
+          },
+        }],
+      });
+      return Response.json({ ok: true });
+    }
+
+    // 助理 推播任務進度（不刪任務）：處理中／卡在 app 核准時讓 LINE 端知道狀態。
+    if (url.pathname === "/tasks/status" && request.method === "POST") {
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
+      const { id, text } = await request.json().catch(() => ({}));
+      if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });
+      const raw = await env.TASKS.get(`task:${id}`);
+      if (!raw) return Response.json({ ok: false, error: "task not found" }, { status: 404 });
+      const task = JSON.parse(raw);
+      await pushText(env, task.userId, text);
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/tasks/complete" && request.method === "POST") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, text } = await request.json().catch(() => ({}));
       if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });
