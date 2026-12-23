@@ -15,7 +15,7 @@
 - 去重：`seen:<webhookEventId>` 1 天。
 - 快捷鍵：SHORTCUT_PENDING 三格（任務交辦/加行事曆/記帳）記 `pending:<userId>` 10 分鐘合併下一則；SHORTCUT_REPLIES 固定回覆（圖片分析提示、使用說明）。
 - 任務分流：`任務：/assistant:/辦事:` 前綴或關鍵字（提醒我、查信、排程、行事曆、訂位/票/房、寄信、回信、付款、刪除、取消訂閱、對帳、帳單、記帳、生活版）→ KV `task:<id>`，回覆已交 助理。
-- 媒體擱置：`hold:<userId>` 25 秒合併補充；`lastmedia:<userId>` 30 分鐘附任務。
+- 媒體方案 A：`hold:<userId>` 記 awaiting_choice/awaiting_supplement，按鈕選直接分析/補充（不限時）/交助理，不點 60 秒自動分析；`lastmedia:<userId>` 30 分鐘附任務。
 - 即時層：Gemini generateContent，system prompt 繁中、結論先行、英文術語括號白話、無脈絡明說、不喊單。媒體 inline 上限約 14MB（base64 膨脹），超過提示改截圖或交 助理。
 - 失敗 fallback：Gemini 錯誤 → 任務佇列 + 回覆不用重傳。
 - 助理 端點（Bearer ASSISTANT_PULL_TOKEN）：GET /tasks、GET /media/<id>、POST /tasks/complete（推播後刪）。
@@ -31,7 +31,7 @@
 - 文字即時回覆 ✓、轉傳圖片 ✓、「任務：」佇列推播 ✓、第二白名單使用者任務（圖片卡路里估算）✓
 - 圖文選單 6 格啟用，快捷鍵合併修正部署 ✓，第三格由「提醒我」改「加行事曆」（Google 行事曆）✓
 - OA 頭像更換 ✓（基本檔案圖片有約 1 小時編輯冷卻）
-- 媒體 25 秒擱置合併部署 ✓
+- 媒體方案 A 按鈕選處理方式（2026-12-23，部署後實測 60 秒自動分析）
 - 首件行事曆任務建立成功（全天活動+地點）
 - LINE 核准寄測試信（2026-12-21）：核准後直接寄出、未跳 app 卡（該類已一律允許）；看門狗提示因此尚未實測，不算驗證通過
 
