@@ -222,6 +222,7 @@ test("圖文選單使用說明: 固定回覆，不經 Gemini、不進佇列", as
   assert.equal(calls.length, 1);
   assert.ok(calls[0].url.includes("/message/reply"));
   assert.ok(calls[0].body.messages[0].text.includes("任務："));
+  assert.ok(calls[0].body.messages[0].text.includes("「我要補充說明」vs"), "使用說明應含補充 vs 交助理區別");
   assert.equal([...kv.map.keys()].some((k) => k.startsWith("task:")), false);
 });
 
