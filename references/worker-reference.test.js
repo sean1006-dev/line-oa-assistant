@@ -576,3 +576,52 @@ test("助理 推播完成訊息同樣清理 Markdown", async () => {
   } finally { globalThis.fetch = origFetch; }
   assert.equal(calls[0].body.messages[0].text, "結論：看 連結 https://example.com");
 });
+
+// ---- 話題污染防護（2026-12-23 實測：換話題問改寫，回覆夾舊圖說明）----
+test("話題污染: 無關新問題（改寫句子）不帶舊圖與前答、不寫回話題", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await kv.put("topic:U1", JSON.stringify({
+      items: [{ messageId: "imgDrug", type: "image" }],
+      turns: [{ q: "", a: "事後避孕藥圖片重點：服用期限與注意事項" }],
+      updatedAt: Date.now(),
+    }));
+    await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-p1", replyToken: "rt", source: { userId: "U1" }, message: { id: "pq1", type: "text", text: "幫我改寫這句話：「再麻煩幫我看一下進度，請問東西大約何時可以好呢？」" } });
+  } finally { globalThis.fetch = orig; }
+  const gem = calls.filter((c) => c.url.includes("generativelanguage"));
+  assert.equal(gem.length, 1);
+  const body = JSON.stringify(gem[0].body);
+  assert.ok(!body.includes("避孕藥") && !body.includes("imgDrug"), "無關新問題不應帶舊話題");
+  assert.equal(gem[0].body.contents[0].parts.filter((x) => x.inlineData).length, 0, "不應附舊圖");
+  assert.equal(JSON.parse(kv.map.get("topic:U1")).turns.length, 1, "不寫回話題輪次");
+});
+
+test("話題污染: 弱相關長句只帶文字前文、不附媒體、不寫回", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await kv.put("topic:U1", JSON.stringify({
+      items: [{ messageId: "imgWeak", type: "image" }],
+      turns: [{ q: "", a: "合約期限是十二月三十一日，違約金另計" }],
+      updatedAt: Date.now(),
+    }));
+    await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-p2", replyToken: "rt", source: { userId: "U1" }, message: { id: "pq2", type: "text", text: "一般來說期限過了之後通常會有什麼處理方式可以參考呢" } });
+  } finally { globalThis.fetch = orig; }
+  const gem = calls.filter((c) => c.url.includes("generativelanguage"));
+  assert.equal(gem.length, 1);
+  assert.ok(JSON.stringify(gem[0].body).includes("合約期限是十二月三十一日"), "弱相關帶文字前文");
+  assert.equal(gem[0].body.contents[0].parts.filter((x) => x.inlineData).length, 0, "弱相關不附媒體");
+  assert.equal(JSON.parse(kv.map.get("topic:U1")).turns.length, 1, "弱相關不寫回話題");
+});
+
+test("話題污染: topicRelevance 分級（指涉/重疊/改寫/無關）", async () => {
+  const { topicRelevance } = await import("./worker-reference.js");
+  const topic = { items: [{ messageId: "i1", type: "image" }], turns: [{ q: "", a: "事後避孕藥服用期限與注意事項" }] };
+  assert.equal(topicRelevance("這張圖的期限是哪天", topic), "media");
+  assert.equal(topicRelevance("那期限是哪天", topic), "media");
+  assert.equal(topicRelevance("避孕藥的期限要注意什麼", topic), "media");
+  assert.equal(topicRelevance("幫我改寫這句話：再麻煩幫我看一下進度", topic), "none");
+  assert.equal(topicRelevance("今天台北天氣如何", topic), "none");
+  assert.equal(topicRelevance("rewrite this sentence for me please", topic), "none");
+});

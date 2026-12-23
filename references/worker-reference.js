@@ -9,6 +9,9 @@
 // 目前話題（2026-12-23 使用者 選定）：批次分析（Gemini 直接分析或交 助理）後，媒體引用＋問題＋回答
 // 存成目前話題（KV topic:<userId>，預設 2 小時過期）；之後接續問（一般文字/語音）自動帶媒體與前答
 // 一起處理，不再跳 Gemini 斷片。新媒體批次分析、「任務：」或傳「新話題」時更新/取代/清除。
+// 話題污染防護（2026-12-23 實測：換話題問改寫，回覆夾舊圖說明）：文字先判相關性——
+// 明顯指涉前文/圖片或關鍵詞重疊多才帶媒體；弱相關只帶文字前文；無關新問題不帶任何舊話題，
+// 照一般問題處理且不寫回話題。語音無法事前判讀，指令明令無關時忽略舊媒體/前文、不主動提舊圖。
 
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
@@ -21,6 +24,7 @@ const SYSTEM_PROMPT = [
   "你沒有 使用者 的私人脈絡（信件、行事曆、帳目）：被問到這類事，明說即時層查不到、已可轉 助理，不要編造。",
   "轉傳進來的圖片／訊息：先摘重點，再給可直接行動的下一步；看不清或資訊不足就明說缺什麼。",
   "不喊單、不預測價格、不給進出場指令；市場內容只講結構與條件。",
+  "不主動提舊圖或舊話題，除非問題明確相關；新問題與附圖無關時只回答新問題，不要夾帶附圖說明。",
   "LINE 不支援 Markdown：只用純文字排版，不要 **粗體**、*斜體*、# 標題、> 引言、```程式碼```、[文字](網址) 連結格式或 $公式$。列點用「・」或數字編號，段落用空行分隔，網址直接寫出。",
 ].join("\n");
 
@@ -254,10 +258,45 @@ async function saveTopic(env, userId, items, question, answer) {
 async function clearTopic(env, userId) {
   if (env.TASKS) await env.TASKS.delete(topicKey(userId));
 }
-// 接續問：帶目前話題的媒體＋前幾輪問答＋新問題（文字或語音）合併一則請求，答完更新話題。
-async function followUpTopic(env, replyToken, userId, topic, supplement) {
+// 話題相關性判斷（防污染）：回傳 "media"（帶媒體＋前文）/ "text"（只帶文字前文）/ "none"（不帶）。
+// 明顯指涉（這張圖/剛才/那期限…）或關鍵詞重疊多 → media；單一關鍵詞重疊的長句 → text；
+// 改寫/翻譯/寫作這類自帶新內容的請求、或與話題無重疊 → none，照新問題處理。
+const TOPIC_MEDIA_REF = /(這張|那張|這圖|那圖|圖裡|圖中|圖片|照片|截圖|上圖|剛才|剛剛|剛傳|前文|上一則|這則|那則|這份|那份|這段|那段|附圖|this (image|photo|picture|screenshot|file)|that (image|photo|picture|screenshot|file)|the image|the photo|above|earlier|previous(ly)?|just sent)/i;
+const TOPIC_FOLLOW_MARK = /^(那|所以|然後|接著|還有|另外呢|what about|and then|so\b)/i;
+const TOPIC_STANDALONE = /(改寫|潤稿|翻譯|幫我寫|寫一封|寫一段|寫一篇|rewrite|rephrase|translate|proofread|draft (a|an|the))/i;
+const TOPIC_STOP_BIGRAMS = new Set(["幫我", "一下", "什麼", "怎麼", "可以", "請問", "這個", "那個", "這是", "那是", "有沒有", "是不是", "需要", "應該", "如果", "因為", "所以", "然後", "分析", "結果", "重點", "注意", "地方", "問題", "回答", "說明", "內容", "圖片", "這張", "那張", "剛才", "前文"]);
+function topicKeywords(topic) {
+  const text = (topic?.turns || []).map((turn) => `${turn.q || ""} ${turn.a || ""}`).join(" ");
+  const keys = new Set();
+  for (const run of text.match(/[\u4e00-\u9fff]{2,}/g) || []) {
+    for (let i = 0; i + 2 <= run.length; i++) {
+      const bg = run.slice(i, i + 2);
+      if (!TOPIC_STOP_BIGRAMS.has(bg)) keys.add(bg);
+    }
+  }
+  for (const w of text.toLowerCase().match(/[a-z][a-z0-9-]{2,}/g) || []) keys.add(w);
+  return keys;
+}
+export function topicRelevance(text, topic) {
+  const q = String(text ?? "").trim();
+  if (!q || !topic?.items?.length) return "none";
+  if (TOPIC_MEDIA_REF.test(q)) return "media";
+  const keys = topicKeywords(topic);
+  let overlap = 0;
+  for (const k of keys) if (q.toLowerCase().includes(k)) overlap++;
+  if (TOPIC_STANDALONE.test(q)) return overlap >= 3 ? "media" : "none";
+  if (overlap >= 2) return "media";
+  if (q.length <= 20 && (TOPIC_FOLLOW_MARK.test(q) || /呢[?？]?$/.test(q) || overlap === 1)) return "media";
+  if (overlap === 1) return "text";
+  return "none";
+}
+
+// 接續問：mode="media" 帶媒體＋前文；mode="text" 只帶文字前文（弱相關，不附媒體、不提附圖）。
+// 語音接續（supplement.media）無法事前判相關性：指令明令語音與舊話題無關時忽略舊媒體/前文。
+async function followUpTopic(env, replyToken, userId, topic, supplement, mode = "media") {
+  const withMedia = mode !== "text";
   const contents = [];
-  for (const item of topic.items) contents.push(await fetchLineContent(env, item.messageId));
+  if (withMedia) for (const item of topic.items) contents.push(await fetchLineContent(env, item.messageId));
   let supplementContent = null;
   if (supplement?.media) supplementContent = await fetchLineContent(env, supplement.media.messageId);
   const totalBytes = contents.reduce((a, c) => a + c.byteLength, 0) + (supplementContent?.byteLength || 0);
@@ -265,7 +304,14 @@ async function followUpTopic(env, replyToken, userId, topic, supplement) {
   const ask = supplement?.text
     ? `使用者 接續問：「${supplement.text}」。`
     : "使用者 接續用語音問（最後一則語音）：先逐字轉寫，再回答。";
-  const instruction = `這是目前話題的接續問。附上的是先前分析的${batchLabel(topic.items)}。\n前文：\n${history || "（無）"}\n${ask}依附的媒體與前文一起回答，不要說看不到圖、不要要求重傳。`;
+  let instruction;
+  if (!withMedia) {
+    instruction = `前文（只有文字，僅供參考：與新問題真的相關才用，不要提任何舊圖或舊媒體）：\n${history || "（無）"}\n${ask}若新問題與前文無關，只回答新問題，不要提舊話題。`;
+  } else if (supplement?.media) {
+    instruction = `附上先前分析的${batchLabel(topic.items)}與一則新語音。前文：\n${history || "（無）"}\n${ask}先轉寫語音。若語音問的是附的媒體或前文，依媒體與前文回答；若語音是無關的新話題，完全忽略附的媒體與前文，只回答語音內容，不要提舊圖或舊話題。`;
+  } else {
+    instruction = `這是目前話題的接續問。附上的是先前分析的${batchLabel(topic.items)}。\n前文：\n${history || "（無）"}\n${ask}只回答接續問，依附的媒體與前文一起回答；不要主動重述附圖說明或舊分析，除非問題需要。不要說看不到圖、不要要求重傳。`;
+  }
   const parts = [{ text: instruction }];
   if (totalBytes <= MAX_INLINE_BYTES) {
     parts.push(...contents.map((c) => ({ inlineData: { mimeType: c.mimeType, data: c.data } })));
@@ -275,10 +321,14 @@ async function followUpTopic(env, replyToken, userId, topic, supplement) {
   }
   const answer = await answerOrQueue(env, replyToken, userId, parts, {
     messageId: supplement?.media?.messageId || topic.items[0].messageId,
-    text: `（即時層暫時不可用，自動轉交）目前話題接續問：${supplement?.text || "（語音）"}。前文：${history}。媒體用 ${topic.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔。`,
-    attachedMedia: topic.items[0], attachedMediaList: topic.items,
+    text: withMedia
+      ? `（即時層暫時不可用，自動轉交）目前話題接續問：${supplement?.text || "（語音）"}。前文：${history}。媒體用 ${topic.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔。`
+      : `（即時層暫時不可用，自動轉交）${supplement?.text || ""}`,
+    attachedMedia: withMedia ? topic.items[0] : null,
+    attachedMediaList: withMedia ? topic.items : [],
   });
-  await saveTopic(env, userId, topic.items, supplement?.text || "（語音接續問）", answer || "");
+  // 弱相關（text）不寫回話題，避免新問題污染話題輪次；強相關才更新。
+  if (withMedia) await saveTopic(env, userId, topic.items, supplement?.text || "（語音接續問）", answer || "");
 }
 
 async function sendMediaChoice(env, replyToken, userId, batch) {
@@ -571,14 +621,21 @@ async function handleEvent(env, event) {
       }
     }
 
-    // 目前話題接續問：一般文字（非「任務：」前綴）或語音，帶媒體與前答一起處理，不跳 Gemini 斷片。
-    // 語音接續僅在無批次等待時（批次補充優先）；想傳新語音批次先傳「新話題」清除。
+    // 目前話題接續問：文字先判相關性（防污染）——強相關帶媒體＋前文、弱相關只帶文字前文、
+    // 無關新問題不帶舊話題、往下照一般問題/辦事分流處理，且不寫回話題。
+    // 語音無法事前判讀，帶媒體＋前文但指令明令無關時忽略；語音接續僅在無批次等待時。
     if (env.TASKS && (msg.type === "text" || msg.type === "audio")
       && !(msg.type === "text" && /^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim()))) {
       const topic = await getTopic(env, userId);
-      if (topic && !(msg.type === "audio" && (await getBatch(env, userId)))) {
+      if (topic && msg.type === "text") {
+        const relevance = topicRelevance(msg.text, topic);
+        if (relevance !== "none") {
+          await followUpTopic(env, event.replyToken, userId, topic, { text: msg.text }, relevance);
+          return;
+        }
+      } else if (topic && msg.type === "audio" && !(await getBatch(env, userId))) {
         await followUpTopic(env, event.replyToken, userId, topic,
-          msg.type === "text" ? { text: msg.text } : { media: { messageId: msg.id, type: msg.type, fileName: null, receivedAt: new Date().toISOString() } });
+          { media: { messageId: msg.id, type: msg.type, fileName: null, receivedAt: new Date().toISOString() } }, "media");
         return;
       }
     }
