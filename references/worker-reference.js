@@ -1,6 +1,6 @@
 // LINE 私人助理中繼（Cloudflare Worker）— 2026-12-19 預建，未部署、無任何金鑰。
 // 設計：Gemini 即時答（文字／圖片／語音／檔案）；辦事類寫入 KV 佇列，助理 拉取處理後 push 回 LINE。
-// 安全邊界：白名單外不回、不處理；敏感操作（寄信／付款／刪除）先在 LINE 跳核准按鈕，使用者點核准才執行。
+// 安全邊界：白名單外不處理，只回被擋訊息（同一人 1 小時限流一次）；敏感操作（寄信／付款／刪除）先在 LINE 跳核准按鈕，使用者點核准才執行。
 // 媒體批次版（2026-12-23 使用者 核准）：連發媒體先以 12 秒安靜窗口收集（每來一則重置計時），
 // 只跳一張卡「收到 N 則：直接分析全部／我要補充說明／交 助理 處理」，點一次處理全部；
 // 補充不限時等下一則文字/語音合併全部媒體一次請求；不點卡 60 秒後自動分析全部；
@@ -212,6 +212,25 @@ async function claimOnce(env, key) {
   }
   return true;
 }
+
+// 非白名單被擋回覆限流（2026-12-23）：同一人 1 小時只回一次，防洗版也省推播額度；
+// KV blocked:<userId>（TTL 1 小時）跨 isolate，記憶體 Map 同 isolate 雙層。回覆只用 reply token，不 push。
+export const BLOCKED_REPLY_MS = 60 * 60 * 1000;
+const blockedReplyAt = new Map();
+async function shouldReplyBlocked(env, userId, now = Date.now()) {
+  if (!userId) return false;
+  const last = blockedReplyAt.get(userId);
+  if (last && now - last < BLOCKED_REPLY_MS) return false;
+  if (env.TASKS) {
+    try {
+      if (await env.TASKS.get(`blocked:${userId}`)) { blockedReplyAt.set(userId, now); return false; }
+      await env.TASKS.put(`blocked:${userId}`, String(now), { expirationTtl: 3600 });
+    } catch { /* KV 讀寫失敗就靠記憶體限流，不擋回覆 */ }
+  }
+  blockedReplyAt.set(userId, now);
+  return true;
+}
+
 const batchKey = (userId) => `batch:${userId}`;
 async function getBatch(env, userId) {
   const raw = await env.TASKS.get(batchKey(userId));
@@ -531,8 +550,13 @@ async function handleEvent(env, event) {
     // 擷取模式：使用者 明確開啟 CAPTURE_MODE=1 的短時間內，回覆白名單外傳訊者的 user ID 供加白名單，取得後立即關閉。
     if (env.CAPTURE_MODE === "1") {
       await replyText(env, event.replyToken, `你的 LINE user ID 是 ${userId}\n把這串交給 使用者 加白名單。`);
+      return;
     }
-    return; // 白名單外：不處理
+    // 非白名單：不處理，只回被擋訊息（同一人 1 小時只回一次，只用 reply token 不 push）。
+    if (await shouldReplyBlocked(env, userId)) {
+      await replyText(env, event.replyToken, "此私人助理僅限授權使用者，您的訊息未被處理。");
+    }
+    return;
   }
 
   // 去重（LINE 可能重送）：KV + 同 isolate 記憶體，競態下也只處理一次

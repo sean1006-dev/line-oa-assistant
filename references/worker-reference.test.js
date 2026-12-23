@@ -625,3 +625,29 @@ test("話題污染: topicRelevance 分級（指涉/重疊/改寫/無關）", asy
   assert.equal(topicRelevance("今天台北天氣如何", topic), "none");
   assert.equal(topicRelevance("rewrite this sentence for me please", topic), "none");
 });
+
+test("非白名單: 回被擋訊息（中文預設）、1 小時限流、只用 reply 不 push、不進佇列", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { calls.push({ url: String(url), body: JSON.parse(opts.body) }); return new Response("{}", { status: 200 }); };
+  const ev = (id) => ({ type: "message", webhookEventId: id, replyToken: "rt-" + id, source: { userId: "U-stranger-1" }, message: { id, type: "text", text: "你好" } });
+  try {
+    await sendEvent(mediaEnv(kv), ev("ev-b1"));
+    await sendEvent(mediaEnv(kv), ev("ev-b2"));
+  } finally { globalThis.fetch = orig; }
+  const replies = calls.filter((c) => c.url.includes("/message/reply"));
+  assert.equal(replies.length, 1, "同一人 1 小時只回一次");
+  assert.equal(replies[0].body.messages[0].text, "此私人助理僅限授權使用者，您的訊息未被處理。");
+  assert.equal(calls.filter((c) => c.url.includes("/message/push")).length, 0, "不 push");
+  assert.equal([...kv.map.keys()].filter((k) => k.startsWith("task:")).length, 0, "不進佇列");
+});
+
+test("非白名單: CAPTURE_MODE 行為不變（回 user ID、不回被擋訊息）", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { calls.push({ url: String(url), body: JSON.parse(opts.body) }); return new Response("{}", { status: 200 }); };
+  try {
+    await sendEvent(mediaEnv(kv, { CAPTURE_MODE: "1" }), { type: "message", webhookEventId: "ev-b3", replyToken: "rt", source: { userId: "U-stranger-2" }, message: { id: "mb3", type: "text", text: "你好" } });
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].body.messages[0].text.includes("U-stranger-2"));
+  assert.ok(!calls[0].body.messages[0].text.includes("僅限授權使用者"));
+});

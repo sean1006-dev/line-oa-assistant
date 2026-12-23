@@ -36,7 +36,7 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 7. **白名單擷取**：SETUP_MODE=1 時使用者傳訊息會收到自己的 user ID → 填入 `ALLOWED_USER_ID`、`SETUP_MODE=0`、部署、查 /health 全綠。加第二人：暫開 `CAPTURE_MODE=1`，對方傳訊息收到自己 ID，加入逗號分隔名單後立刻關 CAPTURE_MODE（開著時任何陌生人都會收到自己的 ID 回覆）。
 8. **佇列偵測 hook**：腳本每 60 秒 GET /tasks（Bearer ASSISTANT_PULL_TOKEN，從 .deploy-state.json 讀），只對新任務 ID wake；dry-run 不可寫 seen 狀態（會吃掉偵測）。Worker instruction：逐則處理、先 POST /tasks/status 推「處理中」、完成 POST /tasks/complete 推播結果、敏感動作 POST /tasks/approval 推 LINE 核准按鈕等使用者點選。看門狗：pending/approved 任務逾 3 分鐘未結案（以 decidedAt 或 receivedAt 起算、每狀態各推一次），偵測腳本本身直接 POST /tasks/status 推「可能卡在 app 核准卡，請回 app 點」，不靠 agent 自覺（卡卡時 agent 本身被擋、提示發不出，2026-12-20 實測）。
 9. **圖文選單**：OA Manager 建 3x2 大圖選單（2500x1686），每格動作「傳送文字訊息」。注意半成品快捷鍵陷阱（見下）。
-10. **驗收**：文字即時回覆、連傳圖片只跳一張批次卡（收到 N 則）、點補充後打字合併全部、不點 60 秒自動分析全部、「任務：…」進佇列推播回覆、白名單外不回覆、需核准動作在 LINE 跳按鈕且點核准後執行、任務卡住逾 3 分鐘 LINE 收到看門狗提示。全過才算完成；若測試動作已選「一律允許」而未跳 app 卡，看門狗不算驗證通過。
+10. **驗收**：文字即時回覆、連傳圖片只跳一張批次卡（收到 N 則）、點補充後打字合併全部、不點 60 秒自動分析全部、「任務：…」進佇列推播回覆、非白名單只回被擋訊息（同一人 1 小時限流一次）、需核准動作在 LINE 跳按鈕且點核准後執行、任務卡住逾 3 分鐘 LINE 收到看門狗提示。全過才算完成；若測試動作已選「一律允許」而未跳 app 卡，看門狗不算驗證通過。
 
 ## 關鍵設計與陷阱（實測踩過）
 
@@ -55,7 +55,7 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 
 ## 安全邊界（不可放寬）
 
-- 白名單外不回、不處理（CAPTURE_MODE 除外且短開即關）。
+- 非白名單不處理，只回「此私人助理僅限授權使用者，您的訊息未被處理。」（同一人 1 小時限流一次、只用 reply token 不 push；CAPTURE_MODE 除外且短開即關，開啟時改回 user ID）。
 - 金鑰只進 Worker Secret / Secure Vault，使用者本人貼上；AI 不讀、不記、不轉述值。
 - 寄信給他人、付款、刪除非促銷資料、對外發訊息、取消訂閱、訂位訂票：先在 LINE 跳核准按鈕，使用者點核准才執行；預先授權清單內的低風險動作免核准。兩層核准與看門狗見建置步驟 1、8。
 - 即時層 prompt 明說無私人脈絡、查不到就講、禁止編造與喊單。
