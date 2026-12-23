@@ -83,6 +83,38 @@ export function classifyTask(text) {
   return TASK_KEYWORDS.some((k) => t.includes(k));
 }
 
+// 媒體補充/話題接續的辦事判讀（2026-12-23 實測缺陷）：補充是辦事指令或私人脈絡需求時
+// 整批進 助理 佇列，不交 Gemini（它查不到帳目/信件/行事曆，只會回「已可轉」卻沒轉）。
+// 判動作意圖、不只看關鍵詞：「這是帳單嗎」「這張多少」是分析問句，照走 Gemini 合併分析；
+// 「記帳」「幫我記帳」「這張幫我記帳」「查我的信」才是辦事。否定（不用記帳）與徵詢（要記帳嗎）不算。
+export function isTaskSupplement(text) {
+  if (!text) return false;
+  const t = text.trim();
+  const lower = t.toLowerCase();
+  if (/^(assistant|task|任務|辦事)\s*[:：]/i.test(t)) return true;
+  // 否定/徵詢不是指令
+  if (/(不用|不要|別|無需|不需|不是要|先不)\s*(幫我|請)?\s*(記帳|查信|寄信|回信|付款|刪除|刪掉|對帳|提醒|訂位|訂票|訂房)/.test(t)) return false;
+  if (/嗎[？?]?$/.test(t) && !/(幫我|麻煩|請(?!問))/.test(t)) return false;
+  // 單詞/短指令（使用者 實測就是只傳「記帳」）
+  if (/^(記帳|查信|寄信|回信|付款|刪除|刪掉|對帳|提醒|設提醒|取消訂閱|訂位|訂票|訂房|行事曆|加行事曆|生活版)[。．.!！]?$/.test(t)) return true;
+  // 明確請託 + 辦事動詞（不限位置：「這筆幫我記帳」）
+  if (/(幫我|請(?!問)|麻煩|我要|我想|要你)\s*(記帳|查信|寄信|回信|付款|刪除|刪掉|對帳|取消訂閱|提醒我|設提醒|建提醒|加提醒|訂位|訂票|訂房|排程)/.test(t)) return true;
+  // 句首辦事動詞（「記帳這張收據」「刪除這張」「付款這筆」）
+  if (/^(記帳|查信|寄信|回信|付款|刪除|刪掉|對帳|取消訂閱|訂位|訂票|訂房|提醒我|設提醒|建提醒|加提醒)/.test(t)) return true;
+  // 指涉這批媒體 + 辦事動詞（「這張要記帳」「全部都記帳」「這則刪掉」）
+  if (/^(這張|這則|這批|這筆|這些|全部|都|把這|將這)[^，。]{0,8}?(記帳|查信|寄信|回信|付款|刪除|刪掉|對帳|取消訂閱|訂位|訂票|訂房|提醒)/.test(t)) return true;
+  // 行事曆/提醒/生活版的加入動作
+  if (/(加到|加入|加進|排進|建到|新增到).{0,6}(行事曆|生活版|提醒)/.test(t)) return true;
+  if (/^(加|建|設|新增)(個|一筆|一則)?(提醒|行事曆|生活版)/.test(t)) return true;
+  // 私人脈絡需求（即時層查不到）：查我的信/帳目/餘額/行事曆、我的信箱…
+  if (/查(一下|查)?(我的)?(信|信箱|郵件|帳目|帳|餘額|行事曆|生活版|待辦|提醒)/.test(t)) return true;
+  if (/我的(信箱|郵件|帳目|餘額|行事曆|待辦|提醒|帳單)/.test(t)) return true;
+  // 英文辦事補充
+  if (/^(please\s+)?(log|record)\b.*\b(expense|this|it)\b/.test(lower)) return true;
+  if (/\b(remind me|add (a )?reminder|check my (mail|email|calendar|account|balance|inbox)|send (an? )?email|delete this|pay this|add to (my |google )?calendar|unsubscribe|book (a|the) (table|flight|hotel))\b/.test(lower)) return true;
+  return false;
+}
+
 // LINE 不渲染 Markdown，符號會原樣顯示（2026-12-23 實測 **粗體** 直接出現）。
 // 送出前統一清理成純文字：Gemini 即時回覆與 助理 推播都走 replyText/pushText，一併生效。
 export function stripMarkdown(text) {
@@ -624,12 +656,23 @@ async function handleEvent(env, event) {
     }
 
     // 批次等待中：文字補充（收集/已跳卡/已選補充）合併全部；語音補充只在已選「我要補充說明」時合併，
-    // 否則語音本身是批次的一則，繼續收集。例外：完整「任務：…」照辦事分流，附上整批進佇列。
+    // 否則語音本身是批次的一則，繼續收集。例外：完整「任務：…」照辦事分流，附上整批進佇列；
+    // 補充本身是辦事指令/私人脈絡需求（記帳/查信/行事曆/提醒/寄信/付款/刪除等）也整批進佇列，
+    // 不交 Gemini（2026-12-23 實測：補充「記帳」即時層回查不到帳目、卻沒真的轉佇列）。
     if (env.TASKS && !(msg.type === "text" && /^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim()))) {
       const batch = await getBatch(env, userId);
       if (batch) {
         if (msg.type === "text" && (await claimOnce(env, `claim:${batch.id}`))) {
           await clearBatch(env, userId, batch.id);
+          if (isTaskSupplement(msg.text)) {
+            await env.TASKS.delete(`lastmedia:${userId}`);
+            await queueTask(env, userId,
+              `任務交辦：${msg.text.trim()}（附${batchLabel(batch.items)}，請用 ${batch.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔，合併補充說明與全部媒體處理；需要辦事就直接辦，敏感動作照核准流程。）`,
+              batch.items[0].messageId, batch.items[0], batch.items);
+            await saveTopic(env, userId, batch.items, msg.text.trim(), "");
+            await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
+            return;
+          }
           await analyzeBatch(env, event.replyToken, userId, batch.items, { text: msg.text });
           return;
         }
@@ -653,6 +696,20 @@ async function handleEvent(env, event) {
       const topic = await getTopic(env, userId);
       if (topic && msg.type === "text") {
         const relevance = topicRelevance(msg.text, topic);
+        // 接續的是辦事指令（分析完收據傳「記帳」）：附話題媒體進佇列，不交 Gemini。
+        // 只限指涉話題者（相關、單詞指令、這張…）；無關辦事（查我的信）往下照一般分流、不附舊圖。
+        const refersToTopic = relevance !== "none"
+          || /^(記帳|付款|刪除|刪掉|對帳|提醒|設提醒|加行事曆|行事曆)[。．.!！]?$/.test(msg.text.trim())
+          || /^(這張|這則|這批|這筆|這些|全部|把這|將這)/.test(msg.text.trim());
+        if (isTaskSupplement(msg.text) && refersToTopic) {
+          await env.TASKS.delete(`lastmedia:${userId}`);
+          await queueTask(env, userId,
+            `任務交辦：${msg.text.trim()}（附目前話題${batchLabel(topic.items)}，請用 ${topic.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔，合併前文處理；需要辦事就直接辦，敏感動作照核准流程。）`,
+            topic.items[0].messageId, topic.items[0], topic.items);
+          await saveTopic(env, userId, topic.items, msg.text.trim(), "");
+          await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
+          return;
+        }
         if (relevance !== "none") {
           await followUpTopic(env, event.replyToken, userId, topic, { text: msg.text }, relevance);
           return;

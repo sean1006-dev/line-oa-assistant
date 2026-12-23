@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import worker, { classifyTask, chunkText, verifyLineSignature, isRecentMedia, MAX_INLINE_BYTES } from "./worker-reference.js";
+import worker, { classifyTask, isTaskSupplement, chunkText, verifyLineSignature, isRecentMedia, MAX_INLINE_BYTES } from "./worker-reference.js";
 
 test("classifyTask: 辦事關鍵字與前綴", () => {
   assert.equal(classifyTask("任務：幫我看今天的信"), true);
@@ -650,4 +650,47 @@ test("非白名單: CAPTURE_MODE 行為不變（回 user ID、不回被擋訊息
   assert.equal(calls.length, 1);
   assert.ok(calls[0].body.messages[0].text.includes("U-stranger-2"));
   assert.ok(!calls[0].body.messages[0].text.includes("僅限授權使用者"));
+});
+
+// ---- 補充辦事分流（2026-12-23 實測缺陷：點補充後傳「記帳」，即時層回查不到帳目卻沒轉佇列）----
+test("補充辦事分流: isTaskSupplement 判動作意圖，分析問句不誤轉", () => {
+  for (const s of ["記帳", "幫我記帳", "這張幫我記帳", "這筆記帳", "記帳這張收據", "查信", "查我的信", "我的帳目", "加行事曆", "加到行事曆", "提醒", "提醒我明天繳費", "寄信給他", "付款", "刪除這張", "log this expense", "check my email", "add to calendar"]) {
+    assert.equal(isTaskSupplement(s), true, s);
+  }
+  for (const s of ["這是帳單嗎", "幫我看期限", "比較這兩張的期限", "這張多少錢", "不用記帳，分析就好", "要記帳嗎", "請問這張要記帳嗎", "摘要重點", ""]) {
+    assert.equal(isTaskSupplement(s), false, s);
+  }
+});
+
+test("補充辦事分流: 點補充後傳「記帳」整批進 助理 佇列，不經 Gemini（實測重現）", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    const p = sendEvent(mediaEnv(kv), imgEvent("ev-sup1", "imgReceipt"));
+    await new Promise((r) => setTimeout(r, 50));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:supplement:imgReceipt"));
+    await p;
+    await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-sup1t", replyToken: "rt", source: { userId: "U1" }, message: { id: "tReceipt", type: "text", text: "記帳" } });
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0, "辦事補充不應交 Gemini");
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  assert.ok(taskKey, "應進 助理 佇列");
+  const task = JSON.parse(kv.map.get(taskKey));
+  assert.ok(task.text.includes("記帳") && task.text.includes("/media/imgReceipt"), task.text);
+  assert.deepEqual(task.attachedMediaList.map((i) => i.messageId), ["imgReceipt"]);
+  assert.ok(calls.some((c) => JSON.stringify(c.body).includes("已交 助理 處理")), "應回已交 助理");
+  assert.equal(kv.map.has("batch:U1"), false);
+});
+
+test("補充辦事分流: 話題接續傳「記帳」附話題媒體進佇列", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await sendEvent(mediaEnv(kv), imgEvent("ev-sup2", "imgTopicReceipt")); // 自動分析存話題
+    await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-sup2t", replyToken: "rt", source: { userId: "U1" }, message: { id: "tTopicReceipt", type: "text", text: "記帳" } });
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1, "只有初次分析走 Gemini");
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  assert.ok(taskKey, "應進 助理 佇列");
+  assert.deepEqual(JSON.parse(kv.map.get(taskKey)).attachedMediaList.map((i) => i.messageId), ["imgTopicReceipt"]);
 });
