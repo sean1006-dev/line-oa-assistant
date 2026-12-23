@@ -67,3 +67,4 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 - 拉佇列：GET /tasks（Bearer）；進度：POST /tasks/status {id,text}；核准：POST /tasks/approval {id,summary}；完成：POST /tasks/complete {id,text}（先推播成功才刪任務）
 - 取附檔：GET /media/<messageId>（Bearer）
 - 改白名單/選單/程式：照上面流程，改完驗 /health 並實際傳一則測試
+- 使用說明圖片卡：「使用說明」回 Morandi 表格排版圖片（Worker 內嵌 `/help-zh.png` 公開回圖供 LINE 抓取）＋完整文字。
