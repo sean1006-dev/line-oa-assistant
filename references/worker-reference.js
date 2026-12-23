@@ -1,4 +1,4 @@
-// LINE 私人助理中繼（Cloudflare Worker）— 參考實作，無任何金鑰。
+// LINE 私人助理中繼（Cloudflare Worker）— 2026-12-19 預建，未部署、無任何金鑰。
 // 設計：Gemini 即時答（文字／圖片／語音／檔案）；辦事類寫入 KV 佇列，助理 拉取處理後 push 回 LINE。
 // 安全邊界：白名單外不回、不處理；敏感操作（寄信／付款／刪除）先在 LINE 跳核准按鈕，使用者點核准才執行。
 // 媒體批次版（2026-12-23 使用者 核准）：連發媒體先以 12 秒安靜窗口收集（每來一則重置計時），
@@ -6,6 +6,9 @@
 // 補充不限時等下一則文字/語音合併全部媒體一次請求；不點卡 60 秒後自動分析全部；
 // 等待期間直接打字也視為補充合併。選安靜窗口而非先跳卡更新計數：LINE 範本訊息送出後不能改，
 // 先跳卡會讓張數過期；窗口收集保證一張卡、張數正確。
+// 目前話題（2026-12-23 使用者 選定）：批次分析（Gemini 直接分析或交 助理）後，媒體引用＋問題＋回答
+// 存成目前話題（KV topic:<userId>，預設 2 小時過期）；之後接續問（一般文字/語音）自動帶媒體與前答
+// 一起處理，不再跳 Gemini 斷片。新媒體批次分析、「任務：」或傳「新話題」時更新/取代/清除。
 
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
@@ -46,7 +49,7 @@ export const SHORTCUT_PENDING = {
   },
   "任務：加到 Google 行事曆（我接著補時間與事項）": {
     prefix: "加到 Google 行事曆：",
-    prompt: "好，請接著傳時間、事項與地點（例如：1/2 上午 10 點開會，市政府站），我交 助理 加到 Google 行事曆。",
+    prompt: "好，請接著傳時間、事項與地點（例如：1/2 上午 10 點開會，市政府），我交 助理 加到 Google 行事曆。",
   },
   "任務：記帳（我接著補金額與項目）": {
     prefix: "記帳：",
@@ -62,6 +65,7 @@ export const SHORTCUT_REPLIES = {
     "・辦事用「任務：」開頭（或點圖文選單）：進 助理 佇列，處理完推播回這裡。",
     "・連傳圖片／語音／檔案會先收集成一批，只跳一張卡：直接分析全部、我要補充說明（打完再傳，合併全部處理）、交 助理 處理；不點 60 秒自動分析全部。",
     "・先傳圖片、30 分鐘內再傳「任務：…」：圖片自動附進任務。",
+    "・分析完會記成「目前話題」（2 小時）：接著問（文字或語音）自動帶圖與前答一起答；傳「新話題」清除，傳新圖或「任務：…」換話題。",
     "・寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。",
   ].join("\n"),
 };
@@ -191,6 +195,63 @@ const batchLabel = (items) => items.length === 1
   ? (MEDIA_LABELS[items[0].type] || "媒體")
   : `${items.length} 則媒體（${items.map((i) => MEDIA_LABELS[i.type] || "媒體").join("、")}）`;
 
+export const TOPIC_TTL_MS_DEFAULT = 2 * 60 * 60 * 1000; // 目前話題保留 2 小時
+const topicKey = (userId) => `topic:${userId}`;
+const topicTtlMs = (env) => {
+  const raw = Number(env.TOPIC_TTL_MS ?? TOPIC_TTL_MS_DEFAULT);
+  return Number.isFinite(raw) && raw > 0 ? raw : TOPIC_TTL_MS_DEFAULT;
+};
+async function getTopic(env, userId) {
+  if (!env.TASKS) return null;
+  const raw = await env.TASKS.get(topicKey(userId));
+  if (!raw) return null;
+  const topic = JSON.parse(raw);
+  if (!topic.items?.length || Date.now() - (topic.updatedAt || 0) > topicTtlMs(env)) {
+    await env.TASKS.delete(topicKey(userId)); // 過期不帶上下文
+    return null;
+  }
+  return topic;
+}
+async function saveTopic(env, userId, items, question, answer) {
+  if (!env.TASKS || !items?.length) return;
+  const prev = await getTopic(env, userId);
+  const sameItems = prev && prev.items.map((i) => i.messageId).join(",") === items.map((i) => i.messageId).join(",");
+  const turns = sameItems ? (prev.turns || []) : [];
+  if (question || answer) turns.push({ q: question || "", a: answer || "" });
+  await env.TASKS.put(topicKey(userId), JSON.stringify({
+    items, turns: turns.slice(-6), updatedAt: Date.now(),
+  }), { expirationTtl: Math.max(60, Math.ceil(topicTtlMs(env) / 1000)) });
+}
+async function clearTopic(env, userId) {
+  if (env.TASKS) await env.TASKS.delete(topicKey(userId));
+}
+// 接續問：帶目前話題的媒體＋前幾輪問答＋新問題（文字或語音）合併一則請求，答完更新話題。
+async function followUpTopic(env, replyToken, userId, topic, supplement) {
+  const contents = [];
+  for (const item of topic.items) contents.push(await fetchLineContent(env, item.messageId));
+  let supplementContent = null;
+  if (supplement?.media) supplementContent = await fetchLineContent(env, supplement.media.messageId);
+  const totalBytes = contents.reduce((a, c) => a + c.byteLength, 0) + (supplementContent?.byteLength || 0);
+  const history = (topic.turns || []).map((t) => `問：${t.q || "（分析媒體）"}\n答：${t.a || "（助理 處理中）"}`).join("\n");
+  const ask = supplement?.text
+    ? `使用者 接續問：「${supplement.text}」。`
+    : "使用者 接續用語音問（最後一則語音）：先逐字轉寫，再回答。";
+  const instruction = `這是目前話題的接續問。附上的是先前分析的${batchLabel(topic.items)}。\n前文：\n${history || "（無）"}\n${ask}依附的媒體與前文一起回答，不要說看不到圖、不要要求重傳。`;
+  const parts = [{ text: instruction }];
+  if (totalBytes <= MAX_INLINE_BYTES) {
+    parts.push(...contents.map((c) => ({ inlineData: { mimeType: c.mimeType, data: c.data } })));
+    if (supplementContent) parts.push({ inlineData: { mimeType: supplementContent.mimeType, data: supplementContent.data } });
+  } else if (supplementContent) {
+    parts.push({ inlineData: { mimeType: supplementContent.mimeType, data: supplementContent.data } });
+  }
+  const answer = await answerOrQueue(env, replyToken, userId, parts, {
+    messageId: supplement?.media?.messageId || topic.items[0].messageId,
+    text: `（即時層暫時不可用，自動轉交）目前話題接續問：${supplement?.text || "（語音）"}。前文：${history}。媒體用 ${topic.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔。`,
+    attachedMedia: topic.items[0], attachedMediaList: topic.items,
+  });
+  await saveTopic(env, userId, topic.items, supplement?.text || "（語音接續問）", answer || "");
+}
+
 async function sendMediaChoice(env, replyToken, userId, batch) {
   const n = batch.items.length;
   const what = n === 1 ? (MEDIA_LABELS[batch.items[0].type] || "媒體") : `${n} 則媒體`;
@@ -232,6 +293,7 @@ async function answerOrQueue(env, replyToken, userId, parts, fallback) {
   try {
     const answer = await askGemini(env, parts);
     await sendText(env, replyToken, userId, answer);
+    return answer;
   } catch (err) {
     console.error("askGemini failed, falling back to 助理 queue", err?.message || err);
     if (!env.TASKS) throw err;
@@ -244,6 +306,7 @@ async function answerOrQueue(env, replyToken, userId, parts, fallback) {
     }));
     const reason = err?.status === 429 ? "即時層額度暫時用完" : "即時層暫時不可用";
     await sendText(env, replyToken, userId, `${reason}，這則已自動轉 助理 處理，不用重傳，完成後推播回這裡。`);
+    return null;
   }
 }
 
@@ -279,12 +342,13 @@ async function analyzeBatch(env, replyToken, userId, items, supplement = null) {
   if (supplementContent) parts.push({ inlineData: { mimeType: supplementContent.mimeType, data: supplementContent.data } });
   const supplementNote = supplement?.text ? `補充說明：「${supplement.text}」。` : supplement?.media ? "另附補充語音，請一併取檔。" : "";
   const fetchList = items.map((i) => `/media/${i.messageId}`).join("、");
-  await answerOrQueue(env, replyToken, userId, parts, {
+  const answer = await answerOrQueue(env, replyToken, userId, parts, {
     messageId: items[0].messageId,
     text: `（即時層暫時不可用，自動轉交）使用者 傳來${batchLabel(items)}，${supplementNote}請用 ${fetchList} 取檔後合併摘重點與下一步。`,
     attachedMedia: items[0],
     attachedMediaList: items,
   });
+  await saveTopic(env, userId, items, supplement?.text || (supplement?.media ? "（語音補充）" : ""), answer || "");
 }
 
 async function fetchLineContent(env, messageId) {
@@ -357,6 +421,7 @@ async function handleEvent(env, event) {
         await queueTask(env, userId,
           `任務交辦：處理附的${batchLabel(batch.items)}，請用 ${batch.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔，合併摘重點與下一步；需要辦事就直接辦，敏感動作照核准流程。`,
           batch.items[0].messageId, batch.items[0], batch.items);
+        await saveTopic(env, userId, batch.items, "交 助理 處理", "");
         await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
         return;
       }
@@ -395,6 +460,16 @@ async function handleEvent(env, event) {
   if (event.webhookEventId && !(await claimOnce(env, `seen:${event.webhookEventId}`))) return;
 
   try {
+    // 清除目前話題：「新話題」單獨傳清除並回覆；「新話題：…」清除後照常處理後段。
+    if (msg.type === "text" && /^(新話題|清除話題|換話題)\s*[:：]?\s*$/.test(msg.text.trim())) {
+      await clearTopic(env, userId);
+      await sendText(env, event.replyToken, userId, "已清除目前話題，下一則從新話題開始。");
+      return;
+    }
+    if (msg.type === "text" && /^(新話題|清除話題|換話題)\s*[:：]/.test(msg.text.trim())) {
+      await clearTopic(env, userId);
+      msg.text = msg.text.trim().replace(/^(新話題|清除話題|換話題)\s*[:：]\s*/, "");
+    }
     // 圖文選單快捷鍵：半成品文字先記待補意圖，不進佇列；固定回覆不經 Gemini，避免即時層編造用法。
     if (msg.type === "text" && SHORTCUT_REPLIES[msg.text.trim()]) {
       await sendText(env, event.replyToken, userId, SHORTCUT_REPLIES[msg.text.trim()]);
@@ -439,6 +514,7 @@ async function handleEvent(env, event) {
           id, userId, text: taskText, messageId: msg.id, attachedMedia,
           receivedAt: new Date().toISOString(), status: "pending",
         }));
+        if (attachedMedia) await saveTopic(env, userId, [attachedMedia], taskText, "");
         await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
         return;
       }
@@ -463,6 +539,18 @@ async function handleEvent(env, event) {
           });
           return;
         }
+      }
+    }
+
+    // 目前話題接續問：一般文字（非「任務：」前綴）或語音，帶媒體與前答一起處理，不跳 Gemini 斷片。
+    // 語音接續僅在無批次等待時（批次補充優先）；想傳新語音批次先傳「新話題」清除。
+    if (env.TASKS && (msg.type === "text" || msg.type === "audio")
+      && !(msg.type === "text" && /^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim()))) {
+      const topic = await getTopic(env, userId);
+      if (topic && !(msg.type === "audio" && (await getBatch(env, userId)))) {
+        await followUpTopic(env, event.replyToken, userId, topic,
+          msg.type === "text" ? { text: msg.text } : { media: { messageId: msg.id, type: msg.type, fileName: null, receivedAt: new Date().toISOString() } });
+        return;
       }
     }
 
@@ -492,6 +580,8 @@ async function handleEvent(env, event) {
         id, userId, text: msg.text, messageId: msg.id, attachedMedia, attachedMediaList,
         receivedAt: new Date().toISOString(), status: "pending",
       }));
+      if (attachedMediaList.length) await saveTopic(env, userId, attachedMediaList, msg.text, "");
+      else if (/^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim())) await clearTopic(env, userId); // 新任務取代舊話題
       const mediaNote = attachedMedia
         ? `已附上你剛才傳的${attachedMediaList.length > 1 ? ` ${attachedMediaList.length} 則媒體` : ({ image: "圖片", audio: "語音", video: "影片", file: "檔案" }[attachedMedia.type] || "媒體")}。`
         : "";
@@ -552,6 +642,7 @@ async function handleEvent(env, event) {
         await analyzeBatch(env, null, userId, still.items); // reply token 已失效，結果改推播
       } catch (err) {
         console.error("auto analyze failed, queueing to 助理", err?.message || err);
+        await saveTopic(env, userId, still.items, "", "");
         await queueTask(env, userId,
           `任務交辦：即時分析失敗，請用 ${still.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔處理附的${batchLabel(still.items)}，合併摘重點與下一步。`,
           still.items[0].messageId, still.items[0], still.items);
@@ -702,6 +793,9 @@ export default {
       const task = JSON.parse(raw);
       await pushText(env, task.userId, text); // 先推播成功，才刪任務，避免結果遺失
       await env.TASKS.delete(`task:${id}`);
+      // 交 助理 的媒體任務完成後，答案回填目前話題，接續問帶得到前答。
+      const items = task.attachedMediaList?.length ? task.attachedMediaList : (task.attachedMedia ? [task.attachedMedia] : []);
+      if (items.length) await saveTopic(env, task.userId, items, task.text || "", text);
       return Response.json({ ok: true });
     }
 
