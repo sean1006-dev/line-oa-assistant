@@ -21,6 +21,7 @@ const SYSTEM_PROMPT = [
   "你沒有 使用者 的私人脈絡（信件、行事曆、帳目）：被問到這類事，明說即時層查不到、已可轉 助理，不要編造。",
   "轉傳進來的圖片／訊息：先摘重點，再給可直接行動的下一步；看不清或資訊不足就明說缺什麼。",
   "不喊單、不預測價格、不給進出場指令；市場內容只講結構與條件。",
+  "LINE 不支援 Markdown：只用純文字排版，不要 **粗體**、*斜體*、# 標題、> 引言、```程式碼```、[文字](網址) 連結格式或 $公式$。列點用「・」或數字編號，段落用空行分隔，網址直接寫出。",
 ].join("\n");
 
 const TASK_KEYWORDS = [
@@ -76,6 +77,34 @@ export function classifyTask(text) {
   const t = text.trim();
   if (/^(assistant|任務|辦事)\s*[:：]/i.test(t)) return true;
   return TASK_KEYWORDS.some((k) => t.includes(k));
+}
+
+// LINE 不渲染 Markdown，符號會原樣顯示（2026-12-23 實測 **粗體** 直接出現）。
+// 送出前統一清理成純文字：Gemini 即時回覆與 助理 推播都走 replyText/pushText，一併生效。
+export function stripMarkdown(text) {
+  let t = String(text ?? "");
+  t = t.replace(/```[^\n`]*\n?([\s\S]*?)```/g, "$1"); // 程式碼區塊保留內容
+  t = t.replace(/`([^`\n]+)`/g, "$1"); // 行內程式碼
+  t = t.replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)[^)]*\)/g, (m, alt, url) => (alt ? `${alt} ${url}` : url));
+  t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)[^)]*\)/g, (m, label, url) => (label === url ? url : `${label} ${url}`));
+  t = t.replace(/^\s{0,3}#{1,6}\s+/gm, ""); // 標題
+  t = t.replace(/^\s{0,3}>\s?/gm, ""); // 引言
+  t = t.replace(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/gm, ""); // 分隔線
+  t = t.replace(/^[ \t]*\|?[ \t:|-]+\|[ \t:|-]*$/gm, ""); // 表格分隔列
+  t = t.replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (m, row) => row.split("|").map((c) => c.trim()).filter(Boolean).join("　"));
+  t = t.replace(/^(\s*)[-*+]\s+/gm, "$1・"); // 列點改全形點
+  t = t.replace(/\$\$([\s\S]+?)\$\$/g, "$1"); // 區塊公式
+  t = t.replace(/\$([^$\n]+)\$/g, "$1"); // 行內公式
+  t = t.replace(/\\rightarrow/g, "→").replace(/\\leftarrow/g, "←").replace(/\\times/g, "×");
+  t = t.replace(/\*\*\*([^*\n]+)\*\*\*/g, "$1");
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  t = t.replace(/\*([^*\n]+)\*/g, "$1");
+  t = t.replace(/___([^_\n]+)___/g, "$1");
+  t = t.replace(/__([^_\n]+)__/g, "$1");
+  t = t.replace(/(^|[\s（(「『])_([^_\n]+)_(?=$|[\s）)」』，。、；：！？])/gm, "$1$2");
+  t = t.replace(/~~([^~\n]+)~~/g, "$1");
+  t = t.replace(/\n{3,}/g, "\n\n");
+  return t.trim();
 }
 
 export function chunkText(text, size = 4500, maxChunks = 5) {
@@ -138,14 +167,14 @@ async function replyText(env, replyToken, text) {
   if (!replyToken) return;
   await linePost(LINE_REPLY_URL, env.LINE_CHANNEL_ACCESS_TOKEN, {
     replyToken,
-    messages: chunkText(text).map((t) => ({ type: "text", text: t })),
+    messages: chunkText(stripMarkdown(text)).map((t) => ({ type: "text", text: t })),
   });
 }
 
 async function pushText(env, userId, text) {
   await linePost(LINE_PUSH_URL, env.LINE_CHANNEL_ACCESS_TOKEN, {
     to: userId,
-    messages: chunkText(text).map((t) => ({ type: "text", text: t })),
+    messages: chunkText(stripMarkdown(text)).map((t) => ({ type: "text", text: t })),
   });
 }
 
@@ -291,7 +320,7 @@ async function queueTask(env, userId, text, messageId, attachedMedia, attachedMe
 // Gemini 即時回答；失敗（429 額度用完等）不丟訊息，原文／媒體引用自動轉 助理 佇列。
 async function answerOrQueue(env, replyToken, userId, parts, fallback) {
   try {
-    const answer = await askGemini(env, parts);
+    const answer = stripMarkdown(await askGemini(env, parts));
     await sendText(env, replyToken, userId, answer);
     return answer;
   } catch (err) {
@@ -680,7 +709,7 @@ async function handleEvent(env, event) {
   }
 }
 
-function requireAssistantAuth(request, env) {
+function require助理Auth(request, env) {
   const auth = request.headers.get("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   return timingSafeEqual(token, env.ASSISTANT_PULL_TOKEN || "");
@@ -715,7 +744,7 @@ export default {
 
     // 助理 拉取／完成任務（需 ASSISTANT_PULL_TOKEN；此 token 只給 助理，不進 LINE）
     if (url.pathname === "/tasks" && request.method === "GET") {
-      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ tasks: [], queueBound: false });
       const list = await env.TASKS.list({ prefix: "task:" });
       const tasks = [];
@@ -729,7 +758,7 @@ export default {
 
     // 助理 取任務附的媒體原檔（需 ASSISTANT_PULL_TOKEN；LINE 內容只能用 channel token 抓，助理 不直接持有）
     if (url.pathname.startsWith("/media/") && request.method === "GET") {
-      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
       const messageId = decodeURIComponent(url.pathname.slice("/media/".length));
       if (!/^[A-Za-z0-9_-]+$/.test(messageId)) return new Response("bad id", { status: 400 });
       const res = await fetch(LINE_CONTENT_URL(messageId), {
@@ -743,7 +772,7 @@ export default {
 
     // 助理 請求 LINE 內核准：推 confirm 模板（核准/拒絕按鈕），任務 status 改 awaiting_approval。
     if (url.pathname === "/tasks/approval" && request.method === "POST") {
-      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, summary } = await request.json().catch(() => ({}));
       if (!id || !summary) return Response.json({ ok: false, error: "id and summary required" }, { status: 400 });
@@ -751,7 +780,7 @@ export default {
       if (!raw) return Response.json({ ok: false, error: "task not found" }, { status: 404 });
       const task = JSON.parse(raw);
       task.status = "awaiting_approval";
-      task.approvalSummary = String(summary).slice(0, 500);
+      task.approvalSummary = stripMarkdown(summary).slice(0, 500);
       await env.TASKS.put(`task:${id}`, JSON.stringify(task));
       await linePost(LINE_PUSH_URL, env.LINE_CHANNEL_ACCESS_TOKEN, {
         to: task.userId,
@@ -772,7 +801,7 @@ export default {
 
     // 助理 推播任務進度（不刪任務）：處理中／卡在 app 核准時讓 LINE 端知道狀態。
     if (url.pathname === "/tasks/status" && request.method === "POST") {
-      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, text } = await request.json().catch(() => ({}));
       if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });
@@ -784,7 +813,7 @@ export default {
     }
 
     if (url.pathname === "/tasks/complete" && request.method === "POST") {
-      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, text } = await request.json().catch(() => ({}));
       if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });
@@ -795,7 +824,7 @@ export default {
       await env.TASKS.delete(`task:${id}`);
       // 交 助理 的媒體任務完成後，答案回填目前話題，接續問帶得到前答。
       const items = task.attachedMediaList?.length ? task.attachedMediaList : (task.attachedMedia ? [task.attachedMedia] : []);
-      if (items.length) await saveTopic(env, task.userId, items, task.text || "", text);
+      if (items.length) await saveTopic(env, task.userId, items, task.text || "", stripMarkdown(text));
       return Response.json({ ok: true });
     }
 

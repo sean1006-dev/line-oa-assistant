@@ -543,3 +543,36 @@ test("目前話題: 交 助理 完成後答案回填，接續問帶前答", asyn
   assert.ok(JSON.stringify(gem[0].body).includes("期限 12/31"), "接續問應帶 助理 前答");
   assert.equal(gem[0].body.contents[0].parts.filter((x) => x.inlineData).length, 1);
 });
+
+test("stripMarkdown: LINE 純文字清理", async () => {
+  const { stripMarkdown } = await import("./worker-reference.js");
+  assert.equal(stripMarkdown("1. **標準禮貌（適合一般催促）**：\n> 「再麻煩幫我看一下進度」"),
+    "1. 標準禮貌（適合一般催促）：\n「再麻煩幫我看一下進度」");
+  assert.equal(stripMarkdown("# 標題\n## 小標\n*斜體* 與 __粗體__ 與 ~~刪除~~ 與 `code`"),
+    "標題\n小標\n斜體 與 粗體 與 刪除 與 code");
+  assert.equal(stripMarkdown("看 [作品集](https://example.com/a_b) 與 ![圖](https://example.com/i.png)"),
+    "看 作品集 https://example.com/a_b 與 圖 https://example.com/i.png");
+  assert.equal(stripMarkdown("```js\nconst a = 1;\n```\n- 第一點\n* 第二點"),
+    "const a = 1;\n\n・第一點\n・第二點");
+  assert.equal(stripMarkdown("萃取 $\\rightarrow$ 訓練成 Skill"), "萃取 → 訓練成 Skill");
+  assert.equal(stripMarkdown("| 項目 | 值 |\n|---|---|\n| 甲 | 1 |"), "項目　值\n\n甲　1");
+  // 一般文字不誤傷：底線識別字、乘號、金額
+  assert.equal(stripMarkdown("檔案 line_assistant_worker.js，3 * 4 = 12，NT$1,516"),
+    "檔案 line_assistant_worker.js，3 * 4 = 12，NT$1,516");
+});
+
+test("助理 推播完成訊息同樣清理 Markdown", async () => {
+  const kv = fakeKV();
+  await kv.put("task:t9", JSON.stringify({ id: "t9", userId: "U1", text: "任務：整理", status: "pending" }));
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => { calls.push({ url: String(url), body: JSON.parse(opts.body) }); return new Response("{}", { status: 200 }); };
+  try {
+    const res = await worker.fetch(new Request("https://example.test/tasks/complete", {
+      method: "POST", headers: { authorization: "Bearer tok", "content-type": "application/json" },
+      body: JSON.stringify({ id: "t9", text: "**結論**：看 [連結](https://example.com)" }),
+    }), { ASSISTANT_PULL_TOKEN: "tok", LINE_CHANNEL_ACCESS_TOKEN: "lt", TASKS: kv }, fakeCtx());
+    assert.equal(res.status, 200);
+  } finally { globalThis.fetch = origFetch; }
+  assert.equal(calls[0].body.messages[0].text, "結論：看 連結 https://example.com");
+});

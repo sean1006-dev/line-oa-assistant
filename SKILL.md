@@ -47,6 +47,7 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 - **驗簽用原始 body**：HMAC-SHA256 比對 `x-line-signature`，不可先 parse 再序列化。Webhook 先回 200 再背景處理（LINE 要求 2 秒內）。
 - **去重**：KV 記 webhookEventId（1 天 TTL），LINE 會重送。
 - **媒體附任務**：先傳媒體、30 分鐘內傳「任務：…」自動附上（`lastmedia:<userId>`），Muse 用 GET /media/<messageId> 取原檔（LINE 內容只能用 channel token 抓，Muse 不直接持有）。
+- **LINE 不渲染 Markdown（2026-12-23 實測）**：即時層回覆的 `**粗體**`、`> 引言` 等符號會原樣顯示。解法雙層：system prompt 要求純文字排版（列點用「・」/編號、網址直接寫），且送出前 `stripMarkdown` 統一清理（去粗斜體/標題/引言/程式碼圍欄/表格/公式符號，連結保留文字+網址）；Gemini 回覆與助理推播（進度/完成/核准摘要）都走同一清理。
 - **即時層失敗不丟訊息**：Gemini 429/異常時原文自動轉 Muse 佇列並回覆「不用重傳」。
 - **部署路徑**：Wrangler CLI 的 OAuth 導向 localhost，在 Muse VM 不可行；Cloudflare API token 路線實測認證失敗（400 Invalid format for Authorization header，原因未明）。可行路徑是 Cloudflare 後台 Edit code 貼上/插入程式後 Deploy。使用者 Chrome 若有擴充干擾頁面控制，改用雲端瀏覽器。
 - **改程式流程**：先改本機 `src/worker.js` + 跑 `node --test` 全過，再到後台做對應插入/取代，Deploy 後查 /health。後台編輯器可能把 export 前綴或單行 if 寫法改掉，插入位置以函式名為準。
