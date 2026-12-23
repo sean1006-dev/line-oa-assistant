@@ -1,8 +1,11 @@
 // LINE 私人助理中繼（Cloudflare Worker）— 參考實作，無任何金鑰。
 // 設計：Gemini 即時答（文字／圖片／語音／檔案）；辦事類寫入 KV 佇列，助理 拉取處理後 push 回 LINE。
 // 安全邊界：白名單外不回、不處理；敏感操作（寄信／付款／刪除）先在 LINE 跳核准按鈕，使用者點核准才執行。
-// 媒體方案 A（2026-12-23）：收到媒體先跳按鈕「直接分析／我要補充說明／交 助理 處理」；
-// 補充不限時等下一則文字/語音合併；不點按鈕 60 秒後自動分析；等待期間直接打字也視為補充合併。
+// 媒體批次版（2026-12-23 使用者 核准）：連發媒體先以 12 秒安靜窗口收集（每來一則重置計時），
+// 只跳一張卡「收到 N 則：直接分析全部／我要補充說明／交 助理 處理」，點一次處理全部；
+// 補充不限時等下一則文字/語音合併全部媒體一次請求；不點卡 60 秒後自動分析全部；
+// 等待期間直接打字也視為補充合併。選安靜窗口而非先跳卡更新計數：LINE 範本訊息送出後不能改，
+// 先跳卡會讓張數過期；窗口收集保證一張卡、張數正確。
 
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
@@ -57,7 +60,7 @@ export const SHORTCUT_REPLIES = {
     "・直接傳文字／圖片／語音／檔案：即時回覆、摘重點。",
     "・轉傳其他 LINE 的訊息或圖片：即時整理對方要什麼、有無期限。",
     "・辦事用「任務：」開頭（或點圖文選單）：進 助理 佇列，處理完推播回這裡。",
-    "・傳圖片／語音／檔案會跳按鈕：直接分析、我要補充說明（打完再傳，合併處理）、交 助理 處理；不點 60 秒自動分析。",
+    "・連傳圖片／語音／檔案會先收集成一批，只跳一張卡：直接分析全部、我要補充說明（打完再傳，合併全部處理）、交 助理 處理；不點 60 秒自動分析全部。",
     "・先傳圖片、30 分鐘內再傳「任務：…」：圖片自動附進任務。",
     "・寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。",
   ].join("\n"),
@@ -157,19 +160,51 @@ async function sendText(env, replyToken, userId, text) {
 
 export const MEDIA_LABELS = { image: "圖片", audio: "語音", video: "影片", file: "檔案" };
 export const MEDIA_CHOICE_MS_DEFAULT = 60000;
+export const MEDIA_BATCH_MS_DEFAULT = 12000; // 連發收集安靜窗口：12 秒無新媒體才跳一張卡
 
-async function sendMediaChoice(env, replyToken, userId, media) {
-  const label = MEDIA_LABELS[media.type] || "媒體";
+// 批次以 batch:<userId> 單鍵收集（同一時間一批）；處理前 claim 防重送/競態重複處理。
+// 處理前先 claim（KV + 同 isolate 記憶體雙層），重送/競態只處理一次；
+// 錯誤通知同樣只推一次，避免連發「處理失敗」。
+const inMemoryClaims = new Set();
+async function claimOnce(env, key) {
+  if (inMemoryClaims.has(key)) return false;
+  inMemoryClaims.add(key);
+  if (env.TASKS) {
+    if (await env.TASKS.get(key)) return false;
+    await env.TASKS.put(key, "1", { expirationTtl: 86400 });
+  }
+  return true;
+}
+const batchKey = (userId) => `batch:${userId}`;
+async function getBatch(env, userId) {
+  const raw = await env.TASKS.get(batchKey(userId));
+  return raw ? JSON.parse(raw) : null;
+}
+async function putBatch(env, userId, batch) {
+  await env.TASKS.put(batchKey(userId), JSON.stringify(batch), { expirationTtl: 3600 });
+}
+async function clearBatch(env, userId, batchId) {
+  const cur = await getBatch(env, userId);
+  if (!batchId || cur?.id === batchId) await env.TASKS.delete(batchKey(userId));
+}
+const batchLabel = (items) => items.length === 1
+  ? (MEDIA_LABELS[items[0].type] || "媒體")
+  : `${items.length} 則媒體（${items.map((i) => MEDIA_LABELS[i.type] || "媒體").join("、")}）`;
+
+async function sendMediaChoice(env, replyToken, userId, batch) {
+  const n = batch.items.length;
+  const what = n === 1 ? (MEDIA_LABELS[batch.items[0].type] || "媒體") : `${n} 則媒體`;
+  const analyzeLabel = n === 1 ? "直接分析" : "直接分析全部";
   const message = {
     type: "template",
-    altText: `收到${label}，要怎麼處理？直接分析／我要補充說明／交 助理 處理`,
+    altText: `收到${what}，要怎麼處理？${analyzeLabel}／我要補充說明／交 助理 處理`,
     template: {
       type: "buttons",
-      text: `收到${label}，要怎麼處理？\n不點的話 60 秒後自動分析；直接打字補充也可以。`,
+      text: `收到${what}，要怎麼處理？\n不點的話 60 秒後自動分析${n === 1 ? "" : "全部"}；直接打字補充也可以。`,
       actions: [
-        { type: "postback", label: "直接分析", data: `media:analyze:${media.messageId}`, displayText: "直接分析" },
-        { type: "postback", label: "我要補充說明", data: `media:supplement:${media.messageId}`, displayText: "我要補充說明" },
-        { type: "postback", label: "交 助理 處理", data: `media:assistant:${media.messageId}`, displayText: "交 助理 處理" },
+        { type: "postback", label: analyzeLabel, data: `media:analyze:${batch.id}`, displayText: analyzeLabel },
+        { type: "postback", label: "我要補充說明", data: `media:supplement:${batch.id}`, displayText: "我要補充說明" },
+        { type: "postback", label: "交 助理 處理", data: `media:assistant:${batch.id}`, displayText: "交 助理 處理" },
       ],
     },
   };
@@ -182,10 +217,11 @@ async function sendMediaChoice(env, replyToken, userId, media) {
   }
 }
 
-async function queueTask(env, userId, text, messageId, attachedMedia) {
+async function queueTask(env, userId, text, messageId, attachedMedia, attachedMediaList = null) {
   const id = `${Date.now()}-${messageId}`;
   await env.TASKS.put(`task:${id}`, JSON.stringify({
     id, userId, text, messageId, attachedMedia,
+    attachedMediaList: attachedMediaList ?? (attachedMedia ? [attachedMedia] : []),
     receivedAt: new Date().toISOString(), status: "pending",
   }));
   return id;
@@ -203,6 +239,7 @@ async function answerOrQueue(env, replyToken, userId, parts, fallback) {
     await env.TASKS.put(`task:${id}`, JSON.stringify({
       id, userId, messageId: fallback.messageId, text: fallback.text,
       attachedMedia: fallback.attachedMedia ?? null,
+      attachedMediaList: fallback.attachedMediaList ?? (fallback.attachedMedia ? [fallback.attachedMedia] : []),
       receivedAt: new Date().toISOString(), status: "pending", fallbackFrom: "gemini",
     }));
     const reason = err?.status === 429 ? "即時層額度暫時用完" : "即時層暫時不可用";
@@ -210,45 +247,43 @@ async function answerOrQueue(env, replyToken, userId, parts, fallback) {
   }
 }
 
-// 分析一則媒體，可帶補充（{text} 或 {media}）；兩者合併成一則 Gemini 請求，不分開答。
-async function analyzeMedia(env, replyToken, userId, media, supplement = null) {
-  const label = MEDIA_LABELS[media.type] || "媒體";
-  const content = await fetchLineContent(env, media.messageId);
-  if (content.byteLength > MAX_INLINE_BYTES) {
-    await sendText(env, replyToken, userId, "這個檔案太大，即時層讀不了（上限約 14MB）。已記下，傳「任務：…」交 助理 取檔處理；或改傳截圖／壓縮版，我即時看。");
+// 分析一批媒體（1..N 則），可帶補充（{text} 或 {media} 語音）；全部合併成一則 Gemini 請求，不分開答。
+async function analyzeBatch(env, replyToken, userId, items, supplement = null) {
+  const contents = [];
+  for (const item of items) contents.push(await fetchLineContent(env, item.messageId));
+  let supplementContent = null;
+  if (supplement?.media) supplementContent = await fetchLineContent(env, supplement.media.messageId);
+  const totalBytes = contents.reduce((a, c) => a + c.byteLength, 0) + (supplementContent?.byteLength || 0);
+  if (contents.some((c) => c.byteLength > MAX_INLINE_BYTES) || totalBytes > MAX_INLINE_BYTES) {
+    await sendText(env, replyToken, userId, "這批媒體太大，即時層讀不了（合計上限約 14MB）。已記下，傳「任務：…」交 助理 取檔處理；或改傳截圖／壓縮版，我即時看。");
     return;
   }
-  let parts;
+  const n = items.length;
+  let instruction;
   if (supplement?.text) {
-    parts = [
-      { text: `使用者 先傳了${label}，接著補充：「${supplement.text}」。合併兩者一起回答，不要分開答。` },
-      { inlineData: { mimeType: content.mimeType, data: content.data } },
-    ];
+    instruction = `使用者 先傳了${batchLabel(items)}，接著補充：「${supplement.text}」。合併全部一起回答，不要分開答。`;
   } else if (supplement?.media) {
-    const c2 = await fetchLineContent(env, supplement.media.messageId);
-    if (c2.byteLength > MAX_INLINE_BYTES) {
-      await sendText(env, replyToken, userId, "補充的媒體太大，即時層讀不了（上限約 14MB）。請傳「任務：…」交 助理 取檔處理。");
-      return;
-    }
-    parts = [
-      { text: "使用者 先傳了媒體、接著補語音/媒體，兩者是同一件事，合併一起回答：先轉寫語音，再依交代處理圖片/檔案。" },
-      { inlineData: { mimeType: content.mimeType, data: content.data } },
-      { inlineData: { mimeType: c2.mimeType, data: c2.data } },
-    ];
-  } else {
-    const instruction = {
+    instruction = `使用者 先傳了${batchLabel(items)}、接著補語音，全部是同一件事，合併一起回答：先逐字轉寫語音，再依交代處理全部媒體。`;
+  } else if (n === 1) {
+    instruction = {
       image: "這是 使用者 轉傳或傳來的圖片。摘重點、指出需要他注意或決定的地方；若是截圖對話，整理對方要什麼、有無期限。",
       audio: "這是 使用者 的語音訊息。先逐字轉寫，再摘他交代的事項；若是辦事交代，列成清單並提醒他可用「任務：」開頭轉交 助理。",
       video: "這是 使用者 傳來的影片。摘重點與需要他注意的地方。",
-      file: `這是 使用者 傳來的檔案（${media.fileName || "未命名"}）。摘重點與需要他注意的地方。`,
-    }[media.type] || "摘重點與需要他注意的地方。";
-    parts = [{ text: instruction }, { inlineData: { mimeType: content.mimeType, data: content.data } }];
+      file: `這是 使用者 傳來的檔案（${items[0].fileName || "未命名"}）。摘重點與需要他注意的地方。`,
+    }[items[0].type] || "摘重點與需要他注意的地方。";
+  } else {
+    instruction = `這是 使用者 連傳的 ${n} 則媒體（依序：${items.map((i) => MEDIA_LABELS[i.type] || "媒體").join("、")}），視為同一件事合併分析：先整體摘重點，再逐則指出需要他注意或決定的地方；截圖對話整理對方要什麼、有無期限；語音先逐字轉寫。`;
   }
-  const supplementNote = supplement?.text ? `補充說明：「${supplement.text}」。` : supplement?.media ? "另附補充媒體，請一併取檔。" : "";
+  const parts = [{ text: instruction },
+    ...contents.map((c) => ({ inlineData: { mimeType: c.mimeType, data: c.data } }))];
+  if (supplementContent) parts.push({ inlineData: { mimeType: supplementContent.mimeType, data: supplementContent.data } });
+  const supplementNote = supplement?.text ? `補充說明：「${supplement.text}」。` : supplement?.media ? "另附補充語音，請一併取檔。" : "";
+  const fetchList = items.map((i) => `/media/${i.messageId}`).join("、");
   await answerOrQueue(env, replyToken, userId, parts, {
-    messageId: media.messageId,
-    text: `（即時層暫時不可用，自動轉交）使用者 傳來${label}，${supplementNote}請用 /media/${media.messageId} 取檔後摘重點與下一步。`,
-    attachedMedia: { messageId: media.messageId, type: media.type, fileName: media.fileName || null, receivedAt: media.receivedAt || new Date().toISOString() },
+    messageId: items[0].messageId,
+    text: `（即時層暫時不可用，自動轉交）使用者 傳來${batchLabel(items)}，${supplementNote}請用 ${fetchList} 取檔後合併摘重點與下一步。`,
+    attachedMedia: items[0],
+    attachedMediaList: items,
   });
 }
 
@@ -296,33 +331,36 @@ async function handleEvent(env, event) {
   // postback 寫回任務 status，hook 偵測 status 變化喚醒 助理 續辦，不必回主聊天。
   if (event.type === "postback") {
     if (!allowedIds.includes(userId) || !env.TASKS) return;
+    if (event.webhookEventId && !(await claimOnce(env, `seen:${event.webhookEventId}`))) return;
     const data = event.postback?.data || "";
-    // 媒體方案 A 按鈕：直接分析／我要補充說明／交 助理 處理。
+    // 媒體批次卡按鈕：直接分析全部／我要補充說明／交 助理 處理（data 帶批次 id＝第一則 messageId）。
     const mm = data.match(/^media:(analyze|supplement|assistant):(.+)$/);
     if (mm) {
-      const holdRaw = await env.TASKS.get(`hold:${userId}`);
-      const hold = holdRaw ? JSON.parse(holdRaw) : null;
-      if (!hold || hold.messageId !== mm[2]) {
-        await sendText(env, event.replyToken, userId, "這則媒體已處理或已過期，請重新傳一次。");
+      const batch = await getBatch(env, userId);
+      if (!batch || batch.id !== mm[2]) {
+        await sendText(env, event.replyToken, userId, "這批媒體已處理或已過期，請重新傳一次。");
         return;
       }
-      const media = { messageId: hold.messageId, type: hold.type, fileName: hold.fileName || null, receivedAt: hold.receivedAt };
       if (mm[1] === "supplement") {
-        // 不限時等補充：hold 不設 TTL，下一則文字/語音合併處理（打多久都行）。
-        await env.TASKS.put(`hold:${userId}`, JSON.stringify({ ...hold, state: "awaiting_supplement" }));
-        await sendText(env, event.replyToken, userId, "好，請接著傳補充說明（文字或語音都可以），打完傳出我合併處理，不用重傳媒體。");
+        // 不限時等補充：下一則文字/語音合併全部媒體處理（打多久都行），不自動分析。
+        await putBatch(env, userId, { ...batch, state: "awaiting_supplement" });
+        await sendText(env, event.replyToken, userId, `好，請接著傳補充說明（文字或語音都可以），打完傳出我合併這 ${batch.items.length} 則一起處理，不用重傳媒體。`);
         return;
       }
-      await env.TASKS.delete(`hold:${userId}`);
+      if (!(await claimOnce(env, `claim:${batch.id}`))) {
+        await sendText(env, event.replyToken, userId, "這批媒體已處理或已過期，請重新傳一次。");
+        return;
+      }
+      await clearBatch(env, userId, batch.id);
       if (mm[1] === "assistant") {
         await env.TASKS.delete(`lastmedia:${userId}`);
         await queueTask(env, userId,
-          `任務交辦：處理附的${MEDIA_LABELS[media.type] || "媒體"}，請用 /media/${media.messageId} 取檔，摘重點與下一步；需要辦事就直接辦，敏感動作照核准流程。`,
-          media.messageId, media);
+          `任務交辦：處理附的${batchLabel(batch.items)}，請用 ${batch.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔，合併摘重點與下一步；需要辦事就直接辦，敏感動作照核准流程。`,
+          batch.items[0].messageId, batch.items[0], batch.items);
         await sendText(env, event.replyToken, userId, "已交 助理 處理，完成後推播回這裡。寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。");
         return;
       }
-      await analyzeMedia(env, event.replyToken, userId, media);
+      await analyzeBatch(env, event.replyToken, userId, batch.items);
       return;
     }
     const m = data.match(/^(approve|reject):(.+)$/);
@@ -353,12 +391,8 @@ async function handleEvent(env, event) {
     return; // 白名單外：不處理
   }
 
-  // 去重（LINE 可能重送）：有 KV 才啟用
-  if (env.TASKS && event.webhookEventId) {
-    const seenKey = `seen:${event.webhookEventId}`;
-    if (await env.TASKS.get(seenKey)) return;
-    await env.TASKS.put(seenKey, "1", { expirationTtl: 86400 });
-  }
+  // 去重（LINE 可能重送）：KV + 同 isolate 記憶體，競態下也只處理一次
+  if (event.webhookEventId && !(await claimOnce(env, `seen:${event.webhookEventId}`))) return;
 
   try {
     // 圖文選單快捷鍵：半成品文字先記待補意圖，不進佇列；固定回覆不經 Gemini，避免即時層編造用法。
@@ -410,21 +444,21 @@ async function handleEvent(env, event) {
       }
     }
 
-    // 媒體等待中（已跳按鈕或已選補充）：下一則文字/語音/媒體直接合併，不等按鈕、不被即時層分開答。
-    // 例外：完整「任務：…」照辦事分流，自動附上該媒體進佇列。
+    // 批次等待中：文字補充（收集/已跳卡/已選補充）合併全部；語音補充只在已選「我要補充說明」時合併，
+    // 否則語音本身是批次的一則，繼續收集。例外：完整「任務：…」照辦事分流，附上整批進佇列。
     if (env.TASKS && !(msg.type === "text" && /^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim()))) {
-      const holdRaw = await env.TASKS.get(`hold:${userId}`);
-      if (holdRaw) {
-        const hold = JSON.parse(holdRaw);
-        const heldMedia = { messageId: hold.messageId, type: hold.type, fileName: hold.fileName || null, receivedAt: hold.receivedAt };
-        if (msg.type === "text") {
-          await env.TASKS.delete(`hold:${userId}`);
-          await analyzeMedia(env, event.replyToken, userId, heldMedia, { text: msg.text });
+      const batch = await getBatch(env, userId);
+      if (batch) {
+        if (msg.type === "text" && (await claimOnce(env, `claim:${batch.id}`))) {
+          await clearBatch(env, userId, batch.id);
+          await analyzeBatch(env, event.replyToken, userId, batch.items, { text: msg.text });
           return;
         }
-        if (["image", "audio", "video", "file"].includes(msg.type) && msg.id !== hold.messageId) {
-          await env.TASKS.delete(`hold:${userId}`);
-          await analyzeMedia(env, event.replyToken, userId, heldMedia, {
+        if (batch.state === "awaiting_supplement" && msg.type === "audio"
+          && !batch.items.some((i) => i.messageId === msg.id)
+          && (await claimOnce(env, `claim:${batch.id}`))) {
+          await clearBatch(env, userId, batch.id);
+          await analyzeBatch(env, event.replyToken, userId, batch.items, {
             media: { messageId: msg.id, type: msg.type, fileName: msg.fileName || null, receivedAt: new Date().toISOString() },
           });
           return;
@@ -439,42 +473,92 @@ async function handleEvent(env, event) {
       }
       // 先轉傳圖片／語音／檔案、再傳「任務：…」的用法：附上 30 分鐘內最近一則媒體，助理 用 /media/<id> 取檔。
       let attachedMedia = null;
-      await env.TASKS.delete(`hold:${userId}`); // 任務已合併媒體，取消擱置的單獨分析
+      let attachedMediaList = [];
+      const batch = await getBatch(env, userId);
+      if (batch) { // 任務附上整批媒體，取消擱置的批次卡/自動分析
+        attachedMediaList = batch.items;
+        attachedMedia = batch.items[0] || null;
+        await claimOnce(env, `claim:${batch.id}`);
+        await clearBatch(env, userId, batch.id);
+      }
       const lastRaw = await env.TASKS.get(`lastmedia:${userId}`);
       if (lastRaw) {
         const last = JSON.parse(lastRaw);
-        if (isRecentMedia(last)) attachedMedia = last;
+        if (!attachedMedia && isRecentMedia(last)) { attachedMedia = last; attachedMediaList = [last]; }
         await env.TASKS.delete(`lastmedia:${userId}`); // 附過或過期都清掉，避免附到下一件不相干的任務
       }
       const id = `${Date.now()}-${msg.id}`;
       await env.TASKS.put(`task:${id}`, JSON.stringify({
-        id, userId, text: msg.text, messageId: msg.id, attachedMedia,
+        id, userId, text: msg.text, messageId: msg.id, attachedMedia, attachedMediaList,
         receivedAt: new Date().toISOString(), status: "pending",
       }));
       const mediaNote = attachedMedia
-        ? `已附上你剛才傳的${{ image: "圖片", audio: "語音", video: "影片", file: "檔案" }[attachedMedia.type] || "媒體"}。`
+        ? `已附上你剛才傳的${attachedMediaList.length > 1 ? ` ${attachedMediaList.length} 則媒體` : ({ image: "圖片", audio: "語音", video: "影片", file: "檔案" }[attachedMedia.type] || "媒體")}。`
         : "";
       await sendText(env, event.replyToken, userId, `已交 助理 處理，完成後推播回這裡。${mediaNote}寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。`);
       return;
     }
 
-    // 媒體方案 A：先跳按鈕讓 使用者 選處理方式；不點 60 秒自動分析（推播結果）。
+    // 媒體批次：先收集（安靜窗口），只跳一張卡；不點 60 秒自動分析全部（推播結果）。
     if (["image", "audio", "video", "file"].includes(msg.type)) {
       const media = { messageId: msg.id, type: msg.type, fileName: msg.fileName || null, receivedAt: new Date().toISOString() };
-      const choiceMs = Number(env.MEDIA_CHOICE_MS ?? env.MEDIA_HOLD_MS ?? MEDIA_CHOICE_MS_DEFAULT);
+      const rawChoice = Number(env.MEDIA_CHOICE_MS ?? MEDIA_CHOICE_MS_DEFAULT);
+      const choiceMs = Number.isFinite(rawChoice) ? rawChoice : MEDIA_CHOICE_MS_DEFAULT;
+      const rawBatch = Number(env.MEDIA_BATCH_MS ?? MEDIA_BATCH_MS_DEFAULT);
+      const batchMs = Number.isFinite(rawBatch) ? rawBatch : MEDIA_BATCH_MS_DEFAULT;
       if (!env.TASKS || choiceMs <= 0) {
-        await analyzeMedia(env, event.replyToken, userId, media);
+        await analyzeBatch(env, event.replyToken, userId, [media]);
         return;
       }
-      await env.TASKS.put(`hold:${userId}`, JSON.stringify({ ...media, state: "awaiting_choice" }), { expirationTtl: 3600 });
       await env.TASKS.put(`lastmedia:${userId}`, JSON.stringify(media), { expirationTtl: 3600 });
-      await sendMediaChoice(env, event.replyToken, userId, media);
+      const existing = await getBatch(env, userId);
+      if (existing && existing.state === "collecting" && !existing.items.some((i) => i.messageId === msg.id)) {
+        // 連發：併入同一批、重置安靜窗口（第一則的 handler 負責計時跳卡），不另跳卡。
+        existing.items.push(media);
+        existing.updatedAt = Date.now();
+        await putBatch(env, userId, existing);
+        return;
+      }
+      if (existing && existing.state === "awaiting_supplement" && !existing.items.some((i) => i.messageId === msg.id)) {
+        // 補充等待中又傳媒體：併入同一批一起處理，不另跳卡、不自動分析。
+        existing.items.push(media);
+        existing.updatedAt = Date.now();
+        await putBatch(env, userId, existing);
+        return;
+      }
+      // 新的一批（無批次，或上一批已跳卡 awaiting_choice）：本 handler 負責收集計時→跳卡→60 秒自動分析。
+      const batch = { id: msg.id, items: [media], state: "collecting", createdAt: Date.now(), updatedAt: Date.now() };
+      await putBatch(env, userId, batch);
+      // 安靜窗口：batchMs 內有新媒體就延長，直到連續 batchMs 無新媒體才跳卡（張數正確、只一張卡）。
+      for (;;) {
+        await new Promise((r) => setTimeout(r, batchMs));
+        const cur = await getBatch(env, userId);
+        if (!cur || cur.id !== batch.id || cur.state !== "collecting") return; // 已被文字補充/任務合併處理
+        const quietFor = Date.now() - (cur.updatedAt || cur.createdAt);
+        if (quietFor >= batchMs - 5) break;
+        await new Promise((r) => setTimeout(r, batchMs - quietFor));
+      }
+      const ready = await getBatch(env, userId);
+      if (!ready || ready.id !== batch.id || ready.state !== "collecting") return;
+      ready.state = "awaiting_choice";
+      await putBatch(env, userId, ready);
+      await sendMediaChoice(env, event.replyToken, userId, ready);
       await new Promise((r) => setTimeout(r, choiceMs));
-      const stillRaw = await env.TASKS.get(`hold:${userId}`);
-      const still = stillRaw ? JSON.parse(stillRaw) : null;
-      if (!still || still.messageId !== msg.id || still.state !== "awaiting_choice") return; // 已點按鈕或已補充合併
-      await env.TASKS.delete(`hold:${userId}`);
-      await analyzeMedia(env, null, userId, media); // reply token 已失效，結果改推播
+      const still = await getBatch(env, userId);
+      if (!still || still.id !== batch.id || still.state !== "awaiting_choice") return; // 已點卡或已補充合併
+      if (!(await claimOnce(env, `claim:${batch.id}`))) return;
+      await clearBatch(env, userId, batch.id);
+      try {
+        await analyzeBatch(env, null, userId, still.items); // reply token 已失效，結果改推播
+      } catch (err) {
+        console.error("auto analyze failed, queueing to 助理", err?.message || err);
+        await queueTask(env, userId,
+          `任務交辦：即時分析失敗，請用 ${still.items.map((i) => `/media/${i.messageId}`).join("、")} 取檔處理附的${batchLabel(still.items)}，合併摘重點與下一步。`,
+          still.items[0].messageId, still.items[0], still.items);
+        if (await claimOnce(env, `errnotified:${batch.id}`)) {
+          await pushText(env, userId, "即時分析暫時失敗，這批已自動轉 助理 處理，不用重傳，完成後推播回這裡。");
+        }
+      }
       return;
     }
 
@@ -497,12 +581,15 @@ async function handleEvent(env, event) {
     // 不把內部錯誤細節或金鑰相關訊息回給 LINE；細節進 Worker log
     console.error("handleEvent failed", err?.message || err);
     try {
-      await sendText(env, event.replyToken, userId, "處理失敗，請稍後再傳一次；若是急事，先回主聊天交代。");
+      // 同一則訊息只通知一次失敗，重送/競態不連發。
+      if (await claimOnce(env, `errnotified:${msg.id || event.webhookEventId || "unknown"}`)) {
+        await sendText(env, event.replyToken, userId, "處理失敗，請稍後再傳一次；若是急事，先回主聊天交代。");
+      }
     } catch { /* reply 與 push 都失敗，只能靠 log */ }
   }
 }
 
-function require助理Auth(request, env) {
+function requireAssistantAuth(request, env) {
   const auth = request.headers.get("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   return timingSafeEqual(token, env.ASSISTANT_PULL_TOKEN || "");
@@ -537,7 +624,7 @@ export default {
 
     // 助理 拉取／完成任務（需 ASSISTANT_PULL_TOKEN；此 token 只給 助理，不進 LINE）
     if (url.pathname === "/tasks" && request.method === "GET") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ tasks: [], queueBound: false });
       const list = await env.TASKS.list({ prefix: "task:" });
       const tasks = [];
@@ -551,7 +638,7 @@ export default {
 
     // 助理 取任務附的媒體原檔（需 ASSISTANT_PULL_TOKEN；LINE 內容只能用 channel token 抓，助理 不直接持有）
     if (url.pathname.startsWith("/media/") && request.method === "GET") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       const messageId = decodeURIComponent(url.pathname.slice("/media/".length));
       if (!/^[A-Za-z0-9_-]+$/.test(messageId)) return new Response("bad id", { status: 400 });
       const res = await fetch(LINE_CONTENT_URL(messageId), {
@@ -565,7 +652,7 @@ export default {
 
     // 助理 請求 LINE 內核准：推 confirm 模板（核准/拒絕按鈕），任務 status 改 awaiting_approval。
     if (url.pathname === "/tasks/approval" && request.method === "POST") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, summary } = await request.json().catch(() => ({}));
       if (!id || !summary) return Response.json({ ok: false, error: "id and summary required" }, { status: 400 });
@@ -594,7 +681,7 @@ export default {
 
     // 助理 推播任務進度（不刪任務）：處理中／卡在 app 核准時讓 LINE 端知道狀態。
     if (url.pathname === "/tasks/status" && request.method === "POST") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, text } = await request.json().catch(() => ({}));
       if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });
@@ -606,7 +693,7 @@ export default {
     }
 
     if (url.pathname === "/tasks/complete" && request.method === "POST") {
-      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!requireAssistantAuth(request, env)) return new Response("unauthorized", { status: 401 });
       if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
       const { id, text } = await request.json().catch(() => ({}));
       if (!id || !text) return Response.json({ ok: false, error: "id and text required" }, { status: 400 });

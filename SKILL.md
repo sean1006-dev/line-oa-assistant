@@ -36,12 +36,12 @@ LINE 官方帳號（OA）→ Cloudflare Worker 中繼（驗簽、白名單、分
 7. **白名單擷取**：SETUP_MODE=1 時使用者傳訊息會收到自己的 user ID → 填入 `ALLOWED_USER_ID`、`SETUP_MODE=0`、部署、查 /health 全綠。加第二人：暫開 `CAPTURE_MODE=1`，對方傳訊息收到自己 ID，加入逗號分隔名單後立刻關 CAPTURE_MODE（開著時任何陌生人都會收到自己的 ID 回覆）。
 8. **佇列偵測 hook**：腳本每 60 秒 GET /tasks（Bearer ASSISTANT_PULL_TOKEN，從 .deploy-state.json 讀），只對新任務 ID wake；dry-run 不可寫 seen 狀態（會吃掉偵測）。Worker instruction：逐則處理、先 POST /tasks/status 推「處理中」、完成 POST /tasks/complete 推播結果、敏感動作 POST /tasks/approval 推 LINE 核准按鈕等使用者點選。看門狗：pending/approved 任務逾 3 分鐘未結案（以 decidedAt 或 receivedAt 起算、每狀態各推一次），偵測腳本本身直接 POST /tasks/status 推「可能卡在 app 核准卡，請回 app 點」，不靠 agent 自覺（卡卡時 agent 本身被擋、提示發不出，2026-12-20 實測）。
 9. **圖文選單**：OA Manager 建 3x2 大圖選單（2500x1686），每格動作「傳送文字訊息」。注意半成品快捷鍵陷阱（見下）。
-10. **驗收**：文字即時回覆、轉傳圖片跳三按鈕、點補充後打字合併、不點 60 秒自動分析、「任務：…」進佇列推播回覆、白名單外不回覆、需核准動作在 LINE 跳按鈕且點核准後執行、任務卡住逾 3 分鐘 LINE 收到看門狗提示。全過才算完成；若測試動作已選「一律允許」而未跳 app 卡，看門狗不算驗證通過。
+10. **驗收**：文字即時回覆、連傳圖片只跳一張批次卡（收到 N 則）、點補充後打字合併全部、不點 60 秒自動分析全部、「任務：…」進佇列推播回覆、白名單外不回覆、需核准動作在 LINE 跳按鈕且點核准後執行、任務卡住逾 3 分鐘 LINE 收到看門狗提示。全過才算完成；若測試動作已選「一律允許」而未跳 app 卡，看門狗不算驗證通過。
 
 ## 關鍵設計與陷阱（實測踩過）
 
 - **半成品快捷鍵斷開**：圖文選單格子送「任務：記帳（我接著補金額）」這類半成品，若直接進佇列，下一則補充會被即時層接走。解法：中繼先記待補意圖（KV `pending:<userId>`，10 分鐘），下一則合併成完整任務；下一則本身是完整「任務：…」則作廢待補。「使用說明」用固定回覆，不經 Gemini（它不知道實際用法會編）。
-- **媒體不能同發（方案 A，2026-12-23）**：LINE 圖片+文字/語音無法同時送，分開發會各答一次。解法：收到媒體先跳按鈕範本「直接分析／我要補充說明／交助理處理」（postback `media:analyze|supplement|assistant:<messageId>`，狀態記 `hold:<userId>`）；直接分析走 Gemini，補充不限時等下一則文字/語音合併（hold 不設 TTL），交助理進佇列附媒體；不點按鈕 60 秒自動分析並推播（`MEDIA_CHOICE_MS` 可調）；等待期間直接打字也視為補充合併，完整「任務：…」則附媒體進佇列。舊 25 秒擱置已淘汰（打字常超過 25 秒，補充會被即時層分開答）。注意：60 秒背景計時靠 Worker waitUntil，部署後須實測逾時自動分析真的觸發。
+- **媒體批次卡（2026-12-23）**：LINE 圖片+文字/語音無法同時送，連發多圖若每張跳一張卡會洗版。解法：媒體先以 12 秒安靜窗口收集（每來一則重置計時，`MEDIA_BATCH_MS` 可調；選窗口而非先跳卡更新計數，因 LINE 範本送出後不能改、張數會過期），只跳一張卡「收到 N 則：直接分析全部／我要補充說明／交助理處理」（postback `media:analyze|supplement|assistant:<batchId>`，批次 id＝第一則 messageId，狀態記 `batch:<userId>`）；點一次處理全部：直接分析全部媒體合併一則 Gemini 請求，補充不限時等下一則文字/語音合併全部，交助理進佇列附全部媒體（`attachedMediaList`）；不點卡 60 秒自動分析全部並推播（`MEDIA_CHOICE_MS`）；等待期間直接打字也視為補充合併，完整「任務：…」附整批進佇列。處理前 claim 去重，自動分析失敗轉佇列只通知一次，舊 `MEDIA_HOLD_MS` 忽略。注意：收集+60 秒背景計時靠 Worker waitUntil，部署後須實測真的觸發；合計超過約 14MB 即時層不讀，改交助理取檔。
 - **Reply token 約 1 分鐘失效**：看圖/聽語音可能逾時，reply 失敗自動改 push（計推播額度；回覆免費）。台灣方案（2026-11 起，稅外，建置前查後台現價）：輕用量 NT$0/200 則推播、中 NT$1,000/3,000、高 NT$1,400/6,000。
 - **驗簽用原始 body**：HMAC-SHA256 比對 `x-line-signature`，不可先 parse 再序列化。Webhook 先回 200 再背景處理（LINE 要求 2 秒內）。
 - **去重**：KV 記 webhookEventId（1 天 TTL），LINE 會重送。

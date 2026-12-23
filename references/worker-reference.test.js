@@ -5,7 +5,7 @@ import worker, { classifyTask, chunkText, verifyLineSignature, isRecentMedia, MA
 
 test("classifyTask: 辦事關鍵字與前綴", () => {
   assert.equal(classifyTask("任務：幫我看今天的信"), true);
-  assert.equal(classifyTask("assistant: 提醒我明天繳費"), true);
+  assert.equal(classifyTask("助理: 提醒我明天繳費"), true);
   assert.equal(classifyTask("幫我查信有沒有帳單"), true);
   assert.equal(classifyTask("這張圖在說什麼"), false);
   assert.equal(classifyTask(""), false);
@@ -235,7 +235,7 @@ test("圖片先擱置、補文字合併成一則 Gemini 請求", async () => {
     if (String(url).includes("generativelanguage")) return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "合併回答" }] } }] }), { status: 200 });
     return new Response("{}", { status: 200 });
   };
-  const env = { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv, GEMINI_API_KEY: "k", GEMINI_MODEL: "m", MEDIA_HOLD_MS: 300 };
+  const env = { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv, GEMINI_API_KEY: "k", GEMINI_MODEL: "m", MEDIA_CHOICE_MS: 300, MEDIA_BATCH_MS: 30 };
   async function send(id, message) {
     const body = JSON.stringify({ events: [{ type: "message", webhookEventId: id, replyToken: "rt", source: { userId: "U1" }, message }] });
     const sig = createHmac("sha256", "s").update(body).digest("base64");
@@ -280,7 +280,7 @@ test("核准按鈕: approval 推 confirm 模板，postback 寫回 approved", asy
 
 // ---- 媒體方案 A（2026-12-23）：按鈕選處理方式 ----
 function mediaEnv(kv, extra = {}) {
-  return { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv, GEMINI_API_KEY: "k", GEMINI_MODEL: "m", MEDIA_CHOICE_MS: 300, ...extra };
+  return { LINE_CHANNEL_SECRET: "s", LINE_CHANNEL_ACCESS_TOKEN: "t", ALLOWED_USER_ID: "U1", TASKS: kv, GEMINI_API_KEY: "k", GEMINI_MODEL: "m", MEDIA_CHOICE_MS: 300, MEDIA_BATCH_MS: 30, ...extra };
 }
 function mediaFetch(calls) {
   return async (url, opts) => {
@@ -297,7 +297,7 @@ async function sendEvent(env, event) {
   await worker.fetch(new Request("https://example.test/webhook", { method: "POST", headers: { "x-line-signature": sig }, body }), env, ctx);
   return Promise.all(ctx.pending);
 }
-const imgEvent = (id) => ({ type: "message", webhookEventId: id, replyToken: "rt", source: { userId: "U1" }, message: { id: "imgA", type: "image" } });
+const imgEvent = (id, msgId = "imgA") => ({ type: "message", webhookEventId: id, replyToken: "rt", source: { userId: "U1" }, message: { id: msgId, type: "image" } });
 const postbackEvent = (data) => ({ type: "postback", replyToken: "rt", source: { userId: "U1" }, postback: { data } });
 
 test("方案A: 媒體先跳三按鈕，不點逾時自動分析並推播", async () => {
@@ -309,16 +309,16 @@ test("方案A: 媒體先跳三按鈕，不點逾時自動分析並推播", async
   assert.deepEqual(btn.body.messages[0].template.actions.map((a) => a.label), ["直接分析", "我要補充說明", "交 助理 處理"]);
   assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1, "逾時應自動分析一次");
   assert.ok(calls.some((c) => c.url.includes("/message/push") && JSON.stringify(c.body).includes("分析結果")), "自動分析結果應推播");
-  assert.equal(kv.map.has("hold:U1"), false);
+  assert.equal(kv.map.has("batch:U1"), false);
 });
 
 test("方案A: 點直接分析立即分析，不等逾時", async () => {
   const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
   globalThis.fetch = mediaFetch(calls);
   try {
-    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a2"));
+    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a2", "imgB"));
     await new Promise((r) => setTimeout(r, 50));
-    await sendEvent(mediaEnv(kv), postbackEvent("media:analyze:imgA"));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:analyze:imgB"));
     assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1);
     await p; // 背景計時醒來應發現已處理、不重複分析（計時 5 秒，改以 hold 已清驗證）
   } finally { globalThis.fetch = orig; }
@@ -328,32 +328,32 @@ test("方案A: 點補充後不限時，逾原計時不自動分析，文字合�
   const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
   globalThis.fetch = mediaFetch(calls);
   try {
-    const p = sendEvent(mediaEnv(kv), imgEvent("ev-a3"));
+    const p = sendEvent(mediaEnv(kv), imgEvent("ev-a3", "imgC"));
     await new Promise((r) => setTimeout(r, 50));
-    await sendEvent(mediaEnv(kv), postbackEvent("media:supplement:imgA"));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:supplement:imgC"));
     await p; // 等過 300ms 原計時
     assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0, "補充模式不應自動分析");
-    assert.equal(JSON.parse(kv.map.get("hold:U1")).state, "awaiting_supplement");
+    assert.equal(JSON.parse(kv.map.get("batch:U1")).state, "awaiting_supplement");
     await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-a3t", replyToken: "rt", source: { userId: "U1" }, message: { id: "tA", type: "text", text: "幫我看期限" } });
   } finally { globalThis.fetch = orig; }
   const gem = calls.filter((c) => c.url.includes("generativelanguage"));
   assert.equal(gem.length, 1);
   assert.ok(JSON.stringify(gem[0].body).includes("幫我看期限"));
-  assert.equal(kv.map.has("hold:U1"), false);
+  assert.equal(kv.map.has("batch:U1"), false);
 });
 
 test("方案A: 點交 助理 進佇列附媒體，不經 Gemini", async () => {
   const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
   globalThis.fetch = mediaFetch(calls);
   try {
-    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a4"));
+    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a4", "imgD"));
     await new Promise((r) => setTimeout(r, 50));
-    await sendEvent(mediaEnv(kv), postbackEvent("media:assistant:imgA"));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:assistant:imgD"));
     p.catch(() => {});
   } finally { globalThis.fetch = orig; }
   const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
   assert.ok(taskKey);
-  assert.equal(JSON.parse(kv.map.get(taskKey)).attachedMedia.messageId, "imgA");
+  assert.equal(JSON.parse(kv.map.get(taskKey)).attachedMedia.messageId, "imgD");
   assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0);
 });
 
@@ -361,12 +361,99 @@ test("方案A: 不點按鈕直接打字補充也合併；過期按鈕不重複�
   const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
   globalThis.fetch = mediaFetch(calls);
   try {
-    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a5"));
+    const p = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-a5", "imgE"));
     await new Promise((r) => setTimeout(r, 50));
     await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-a5t", replyToken: "rt", source: { userId: "U1" }, message: { id: "tB", type: "text", text: "這是帳單嗎" } });
-    await sendEvent(mediaEnv(kv), postbackEvent("media:analyze:imgA"));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:analyze:imgE"));
     p.catch(() => {});
   } finally { globalThis.fetch = orig; }
   assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1, "只合併分析一次");
   assert.ok(calls.some((c) => JSON.stringify(c.body).includes("已處理或已過期")));
+});
+
+test("批次版: 連發 3 圖只跳一張卡（收到 3 則），不點自動分析全部一次", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    const p1 = sendEvent(mediaEnv(kv), imgEvent("ev-c1", "imgF"));
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = sendEvent(mediaEnv(kv), imgEvent("ev-c2", "imgG"));
+    await new Promise((r) => setTimeout(r, 10));
+    const p3 = sendEvent(mediaEnv(kv), imgEvent("ev-c3", "imgG2"));
+    await Promise.all([p1, p2, p3]);
+  } finally { globalThis.fetch = orig; }
+  const cards = calls.filter((c) => c.body?.messages?.[0]?.type === "template");
+  assert.equal(cards.length, 1, "連發只應跳一張卡");
+  assert.ok(cards[0].body.messages[0].template.text.includes("收到3 則媒體"));
+  assert.deepEqual(cards[0].body.messages[0].template.actions.map((a) => a.label), ["直接分析全部", "我要補充說明", "交 助理 處理"]);
+  const gem = calls.filter((c) => c.url.includes("generativelanguage"));
+  assert.equal(gem.length, 1, "自動分析全部只送一次請求");
+  assert.equal(gem[0].body.contents[0].parts.filter((x) => x.inlineData).length, 3, "一次請求含 3 張圖");
+  assert.equal(kv.map.has("batch:U1"), false);
+});
+
+test("批次版: 點補充後文字合併全部媒體一次請求，不自動分析", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    const p1 = sendEvent(mediaEnv(kv), imgEvent("ev-d1", "imgS1"));
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = sendEvent(mediaEnv(kv), imgEvent("ev-d2", "imgS2"));
+    await new Promise((r) => setTimeout(r, 80)); // 過收集窗口、卡已跳
+    assert.equal(calls.filter((c) => c.body?.messages?.[0]?.type === "template").length, 1);
+    await sendEvent(mediaEnv(kv), postbackEvent("media:supplement:imgS1"));
+    await Promise.all([p1, p2]); // 過 60 秒自動計時（測試縮放 300ms）
+    assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0, "補充模式不自動分析");
+    await sendEvent(mediaEnv(kv), { type: "message", webhookEventId: "ev-dt", replyToken: "rt", source: { userId: "U1" }, message: { id: "tS", type: "text", text: "比較這兩張的期限" } });
+  } finally { globalThis.fetch = orig; }
+  const gem = calls.filter((c) => c.url.includes("generativelanguage"));
+  assert.equal(gem.length, 1);
+  assert.equal(gem[0].body.contents[0].parts.filter((x) => x.inlineData).length, 2);
+  assert.ok(JSON.stringify(gem[0].body).includes("比較這兩張的期限"));
+});
+
+test("批次版: 點交 助理 附全部媒體進佇列", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    const p1 = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-e1", "imgT1"));
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = sendEvent(mediaEnv(kv, { MEDIA_CHOICE_MS: 800 }), imgEvent("ev-e2", "imgT2"));
+    await new Promise((r) => setTimeout(r, 80));
+    await sendEvent(mediaEnv(kv), postbackEvent("media:assistant:imgT1"));
+    await Promise.all([p1, p2]);
+  } finally { globalThis.fetch = orig; }
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  const task = JSON.parse(kv.map.get(taskKey));
+  assert.deepEqual(task.attachedMediaList.map((i) => i.messageId), ["imgT1", "imgT2"]);
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0);
+});
+
+test("方案A修復: 同一事件重送只跳一次按鈕、只分析一次", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await Promise.all([
+      sendEvent(mediaEnv(kv), imgEvent("ev-dup", "imgH")),
+      sendEvent(mediaEnv(kv), imgEvent("ev-dup", "imgH")),
+    ]);
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => c.body?.messages?.[0]?.type === "template").length, 1);
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1);
+  assert.equal(calls.filter((c) => JSON.stringify(c.body).includes("處理失敗")).length, 0);
+});
+
+test("方案A修復: 自動分析取檔失敗只通知一次並轉 助理 佇列", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url: String(url), body: opts?.body ? JSON.parse(opts.body) : null });
+    if (String(url).includes("api-data.line.me")) return new Response("gone", { status: 404 });
+    return new Response("{}", { status: 200 });
+  };
+  try { await sendEvent(mediaEnv(kv), imgEvent("ev-fail", "imgI")); } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => JSON.stringify(c.body).includes("處理失敗")).length, 0);
+  assert.equal(calls.filter((c) => JSON.stringify(c.body).includes("已自動轉 助理")).length, 1);
+  const taskKey = [...kv.map.keys()].find((k) => k.startsWith("task:"));
+  assert.ok(taskKey, "應轉 助理 佇列");
+  assert.equal(JSON.parse(kv.map.get(taskKey)).attachedMedia.messageId, "imgI");
 });
