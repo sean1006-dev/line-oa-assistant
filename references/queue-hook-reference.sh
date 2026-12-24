@@ -21,7 +21,7 @@ try:
 except Exception as e:
     print(json.dumps({"error": str(e)})); sys.exit(0)
 tasks = data.get("tasks", [])
-keys = [f"{t['id']}:{t.get('status','pending')}" for t in tasks if t.get("status") != "awaiting_approval"]
+keys = [f"{t['id']}:{t.get('status','pending')}" for t in tasks if t.get("status") not in ("awaiting_approval", "awaiting_reply")]
 new = [k for k in keys if k not in seen]
 # 看門狗：任務超過 3 分鐘未結案（多半卡 app 核准卡），由腳本直接推 LINE 提示，不靠 agent 自覺
 now = datetime.now(timezone.utc)

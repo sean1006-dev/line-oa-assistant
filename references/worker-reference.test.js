@@ -698,3 +698,144 @@ test("補充辦事分流: 話題接續傳「記帳」附話題媒體進佇列", 
   assert.ok(taskKey, "應進 助理 佇列");
   assert.deepEqual(JSON.parse(kv.map.get(taskKey)).attachedMediaList.map((i) => i.messageId), ["imgTopicReceipt"]);
 });
+// ---- 接續回覆（2026-12-24 修復：助理推播提問、使用者回覆接不回原任務）----
+function askEnv(kv, extra = {}) {
+  return { TASKS: kv, ELLA_PULL_TOKEN: "tok", ASSISTANT_PULL_TOKEN: "tok",
+    LINE_CHANNEL_ACCESS_TOKEN: "lt", LINE_CHANNEL_SECRET: "s", ALLOWED_USER_ID: "U1",
+    GEMINI_API_KEY: "g", GEMINI_MODEL: "m", MEDIA_BATCH_MS: "10", MEDIA_CHOICE_MS: "10", ...extra };
+}
+async function askTask(env, id, question) {
+  return worker.fetch(new Request("https://example.test/tasks/ask", {
+    method: "POST", headers: { authorization: "Bearer tok", "content-type": "application/json" },
+    body: JSON.stringify({ id, question }),
+  }), env, fakeCtx());
+}
+const askTextEvent = (evId, msgId, text, userId = "U1") => ({
+  type: "message", webhookEventId: evId, replyToken: "rt",
+  source: { userId }, message: { id: msgId, type: "text", text },
+});
+async function seedTask(kv, id, text) {
+  await kv.put(`task:${id}`, JSON.stringify({
+    id, userId: "U1", text, status: "pending", receivedAt: new Date().toISOString(),
+  }));
+}
+
+test("接續回覆: /tasks/ask 推播問題並記錄等待，回覆整批進佇列續辦（實測重現）", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk1", "任務：把剛報名的講座加入行事曆");
+    const res = await askTask(askEnv(kv), "tAsk1", "你要加哪一場？台北場還是台中場？");
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(await kv.get("task:tAsk1")).status, "awaiting_reply");
+    assert.ok(calls.some((c) => c.url.includes("/message/push")
+      && JSON.stringify(c.body).includes("你要加哪一場")
+      && JSON.stringify(c.body).includes("直接在這裡回覆")), "問題應推播到 LINE 並說明直接回覆");
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask1", "mAsk1", "台北場"));
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0, "回覆不應落 Gemini");
+  assert.equal(kv.map.has("task:tAsk1"), false, "原任務應移除防重複");
+  assert.equal(kv.map.has("awaiting:U1"), false, "等待清單應清空");
+  const tasks = [...kv.map.entries()].filter(([k]) => k.startsWith("task:"))
+    .map(([, v]) => JSON.parse(v));
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].status, "pending");
+  assert.ok(tasks[0].text.includes("任務續辦") && tasks[0].text.includes("把剛報名的講座加入行事曆")
+    && tasks[0].text.includes("你要加哪一場") && tasks[0].text.includes("台北場"), tasks[0].text);
+  assert.ok(calls.some((c) => JSON.stringify(c.body).includes("續辦原任務")), "LINE 應回已交續辦");
+});
+
+test("接續回覆: /tasks/ask 無授權 401、任務不存在 404、推播失敗回復原狀", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk2", "任務：訂位");
+    const noAuth = await worker.fetch(new Request("https://example.test/tasks/ask", {
+      method: "POST", body: JSON.stringify({ id: "tAsk2", question: "幾位？" }),
+    }), askEnv(kv), fakeCtx());
+    assert.equal(noAuth.status, 401);
+    assert.equal((await askTask(askEnv(kv), "nope", "幾位？")).status, 404);
+    globalThis.fetch = async () => new Response("err", { status: 500 });
+    assert.equal((await askTask(askEnv(kv), "tAsk2", "幾位？")).status, 502);
+  } finally { globalThis.fetch = orig; }
+  assert.equal(JSON.parse(await kv.get("task:tAsk2")).status, "pending", "推播失敗應回復原狀態");
+  assert.equal(kv.map.has("awaiting:U1"), false, "推播失敗不應留下等待狀態誤吞下一則");
+});
+
+test("接續回覆: 逾時不誤吞（2 小時外照一般分流）", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk3", "任務：訂位");
+    await askTask(askEnv(kv), "tAsk3", "幾位？");
+    const list = JSON.parse(await kv.get("awaiting:U1"));
+    list[0].askedAt = Date.now() - 2 * 60 * 60 * 1000 - 1000;
+    await kv.put("awaiting:U1", JSON.stringify(list));
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask3", "mAsk3", "今天天氣如何"));
+  } finally { globalThis.fetch = orig; }
+  assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 1, "逾時後應照一般問題走 Gemini");
+  assert.equal(kv.map.has("awaiting:U1"), false, "過期等待應清除");
+});
+
+test("接續回覆: 「任務：」新任務與「新話題」清除等待、不誤吞", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk4", "任務：訂位");
+    await askTask(askEnv(kv), "tAsk4", "幾位？");
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask4", "mAsk4", "任務：幫我查信"));
+    assert.equal(kv.map.has("awaiting:U1"), false, "明確新任務應清除等待");
+    const tasks = [...kv.map.entries()].filter(([k]) => k.startsWith("task:"))
+      .map(([, v]) => JSON.parse(v));
+    assert.ok(tasks.some((t) => t.text === "任務：幫我查信"), "新任務應照常進佇列");
+    assert.ok(!tasks.some((t) => t.text.includes("任務續辦")), "新任務不應被當回覆");
+    await seedTask(kv, "tAsk5", "任務：訂票");
+    await askTask(askEnv(kv), "tAsk5", "哪一天？");
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask5", "mAsk5", "新話題"));
+    assert.equal(kv.map.has("awaiting:U1"), false, "新話題應清除等待");
+    assert.ok(calls.some((c) => JSON.stringify(c.body).includes("等待中的問題也一併取消")));
+  } finally { globalThis.fetch = orig; }
+});
+
+test("接續回覆: 多個等待問題取最新先答、其餘保留註明", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk6", "任務：訂位");
+    await seedTask(kv, "tAsk7", "任務：訂票");
+    await askTask(askEnv(kv), "tAsk6", "訂位幾位？");
+    const res2 = await askTask(askEnv(kv), "tAsk7", "訂票哪一天？");
+    assert.equal((await res2.json()).waiting, 2);
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask6", "mAsk6", "週六"));
+    let tasks = [...kv.map.entries()].filter(([k]) => k.startsWith("task:"))
+      .map(([, v]) => JSON.parse(v));
+    assert.ok(tasks.some((t) => t.text.includes("訂票哪一天") && t.text.includes("週六")), "先答最新一題");
+    assert.equal(JSON.parse(await kv.get("awaiting:U1")).length, 1, "較早一題保留");
+    assert.ok(calls.some((c) => JSON.stringify(c.body).includes("另有 1 個等待中的問題")));
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask7", "mAsk7", "四位"));
+    tasks = [...kv.map.entries()].filter(([k]) => k.startsWith("task:"))
+      .map(([, v]) => JSON.parse(v));
+    assert.ok(tasks.some((t) => t.text.includes("訂位幾位") && t.text.includes("四位")), "再答較早一題");
+    assert.equal(kv.map.has("awaiting:U1"), false);
+  } finally { globalThis.fetch = orig; }
+});
+
+test("接續回覆: 語音回覆附檔進佇列續辦；非白名單不受影響", async () => {
+  const kv = fakeKV(); const calls = []; const orig = globalThis.fetch;
+  globalThis.fetch = mediaFetch(calls);
+  try {
+    await seedTask(kv, "tAsk8", "任務：訂位");
+    await askTask(askEnv(kv), "tAsk8", "幾位？");
+    await sendEvent(askEnv(kv), askTextEvent("ev-ask8x", "mAsk8x", "四位", "U9"));
+    assert.equal(JSON.parse(await kv.get("awaiting:U1")).length, 1, "非白名單訊息不應吃掉等待");
+    await sendEvent(askEnv(kv), {
+      type: "message", webhookEventId: "ev-ask8", replyToken: "rt",
+      source: { userId: "U1" }, message: { id: "audAsk8", type: "audio" },
+    });
+  } finally { globalThis.fetch = orig; }
+  const tasks = [...kv.map.entries()].filter(([k]) => k.startsWith("task:"))
+    .map(([, v]) => JSON.parse(v));
+  assert.equal(tasks.length, 1);
+  assert.ok(tasks[0].text.includes("任務續辦") && tasks[0].text.includes("/media/audAsk8"), tasks[0].text);
+  assert.deepEqual(tasks[0].attachedMediaList.map((i) => i.messageId), ["audAsk8"]);
+});

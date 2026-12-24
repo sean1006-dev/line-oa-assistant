@@ -13,6 +13,13 @@
 // 明顯指涉前文/圖片或關鍵詞重疊多才帶媒體；弱相關只帶文字前文；無關新問題不帶任何舊話題，
 // 照一般問題處理且不寫回話題。語音無法事前判讀，指令明令無關時忽略舊媒體/前文、不主動提舊圖。
 
+// 接續回覆（2026-12-24 修復實測缺陷：助理推播提問、使用者回覆卻落入通用回覆沒接回原任務）：
+// 助理處理佇列任務缺資訊時 POST /tasks/ask {id, question}：任務 status 改 awaiting_reply、
+// 問題綁 userId＋原 task id 存 KV awaiting:<userId>（清單，預設 2 小時過期）並推播到 LINE；
+// 使用者下一則文字/語音回覆整批（原任務＋問題＋回覆）以新 task id 進佇列續辦，LINE 回「已交助理續辦」，
+// 不落 Gemini/通用回覆。多個等待問題取最新先答、其餘保留註明；「任務：…」/快捷鍵/「新話題」
+// 是明確新意圖，清除等待不誤吞；使用說明不吃回覆也不清除；比問題更新的媒體批次優先。
+
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
 const LINE_CONTENT_URL = (id) => `https://api-data.line.me/v2/bot/message/${encodeURIComponent(id)}/content`;
@@ -72,6 +79,7 @@ export const SHORTCUT_REPLIES = {
     "・「我要補充說明」vs「交 助理 處理」：補充是你補一句、Gemini 即時合併分析（補的是記帳等辦事會自動轉 助理）；交 助理 是整批進佇列，用私人脈絡辦事（查信、記帳、行事曆），完成推播回來，較慢但能辦事。",
     "・先傳圖片、30 分鐘內再傳「任務：…」：圖片自動附進任務。",
     "・分析完會記成「目前話題」（2 小時）：接著問（文字或語音）自動帶圖與前答一起答；傳「新話題」清除，傳新圖或「任務：…」換話題。",
+    "・助理 處理任務缺資訊時會在這裡問你：直接回覆（文字或語音）就接回原任務續辦（2 小時內）；想改交新任務，用「任務：」開頭或先傳「新話題」，等待中的問題就取消。",
     "・寄信、付款、刪除這類動作會在這裡跳核准按鈕，你點核准才執行。",
   ].join("\n"),
 };
@@ -326,6 +334,65 @@ async function saveTopic(env, userId, items, question, answer) {
 async function clearTopic(env, userId) {
   if (env.TASKS) await env.TASKS.delete(topicKey(userId));
 }
+
+// 接續回覆等待清單（見檔頭）：awaiting:<userId> 存 [{taskId, question, originalText,
+// attachedMedia, attachedMediaList, askedAt}]，最新在最後；逐筆檢查逾時，過期不誤吞。
+export const AWAITING_REPLY_TTL_MS_DEFAULT = 2 * 60 * 60 * 1000; // 與目前話題一致：2 小時
+const awaitingKey = (userId) => `awaiting:${userId}`;
+const awaitingTtlMs = (env) => {
+  const raw = Number(env.AWAITING_REPLY_TTL_MS ?? AWAITING_REPLY_TTL_MS_DEFAULT);
+  return Number.isFinite(raw) && raw > 0 ? raw : AWAITING_REPLY_TTL_MS_DEFAULT;
+};
+async function getAwaiting(env, userId) {
+  if (!env.TASKS || !userId) return [];
+  const raw = await env.TASKS.get(awaitingKey(userId));
+  if (!raw) return [];
+  let list;
+  try { list = JSON.parse(raw); } catch { list = []; }
+  if (!Array.isArray(list)) list = [];
+  const live = list.filter((e) => e?.taskId && Date.now() - (e.askedAt || 0) <= awaitingTtlMs(env));
+  if (live.length !== list.length) await putAwaiting(env, userId, live);
+  return live;
+}
+async function putAwaiting(env, userId, list) {
+  if (!env.TASKS) return;
+  if (!list.length) { await env.TASKS.delete(awaitingKey(userId)); return; }
+  await env.TASKS.put(awaitingKey(userId), JSON.stringify(list.slice(-5)),
+    { expirationTtl: Math.max(60, Math.ceil(awaitingTtlMs(env) / 1000)) });
+}
+async function clearAwaiting(env, userId) {
+  const list = await getAwaiting(env, userId);
+  if (list.length) await env.TASKS.delete(awaitingKey(userId));
+  return list.length;
+}
+async function removeAwaitingForTask(env, userId, taskId) {
+  const list = await getAwaiting(env, userId);
+  const kept = list.filter((e) => e.taskId !== taskId);
+  if (kept.length !== list.length) await putAwaiting(env, userId, kept);
+}
+// 使用者回覆接回原任務：整批以新 task id 進佇列續辦、刪原任務防重複，LINE 回明確狀態。
+// 比問題更新的媒體批次等待中時不搶，批次處理後清除等待，避免舊問題誤吞後續訊息。
+async function consumeAwaitingReply(env, replyToken, userId, msg) {
+  const list = await getAwaiting(env, userId);
+  if (!list.length) return false;
+  const entry = list[list.length - 1];
+  const batch = await getBatch(env, userId);
+  if (batch && (batch.updatedAt || batch.createdAt || 0) > (entry.askedAt || 0)) return false;
+  const remaining = list.slice(0, -1);
+  await putAwaiting(env, userId, remaining);
+  const isAudio = msg.type === "audio";
+  const answerMedia = isAudio
+    ? { messageId: msg.id, type: "audio", fileName: null, receivedAt: new Date().toISOString() } : null;
+  const attachedMediaList = [...(entry.attachedMediaList || []), ...(answerMedia ? [answerMedia] : [])];
+  const replyPart = isAudio
+    ? `（語音回覆，請用 /media/${msg.id} 取檔逐字轉寫後依內容續辦）` : msg.text;
+  const text = `任務續辦（接續回覆）：原任務（id ${entry.taskId}）：「${entry.originalText}」\n助理 先前問：「${entry.question}」\n使用者回覆：「${replyPart}」\n請依回覆續辦原任務；完成時用 POST /tasks/complete 以這個新任務 id 推播結果（原任務紀錄已移除，不要重複推播）。若還需要補充，再用 POST /tasks/ask 提問。`;
+  await queueTask(env, userId, text, msg.id, attachedMediaList[0] || null, attachedMediaList);
+  await env.TASKS.delete(`task:${entry.taskId}`);
+  await sendText(env, replyToken, userId,
+    `已收到回覆，已交 助理 續辦原任務，完成後推播回這裡。${remaining.length ? `另有 ${remaining.length} 個等待中的問題，下一則回覆會接續回答（最新優先）。` : ""}`);
+  return true;
+}
 // 話題相關性判斷（防污染）：回傳 "media"（帶媒體＋前文）/ "text"（只帶文字前文）/ "none"（不帶）。
 // 明顯指涉（這張圖/剛才/那期限…）或關鍵詞重疊多 → media；單一關鍵詞重疊的長句 → text；
 // 改寫/翻譯/寫作這類自帶新內容的請求、或與話題無重疊 → none，照新問題處理。
@@ -555,6 +622,7 @@ async function handleEvent(env, event, origin = "") {
       if (mm[1] === "supplement") {
         // 不限時等補充：下一則文字/語音合併全部媒體處理（打多久都行），不自動分析。
         await putBatch(env, userId, { ...batch, state: "awaiting_supplement" });
+        await clearAwaiting(env, userId); // 使用者改處理這批，等待中的問題取消
         await sendText(env, event.replyToken, userId, `好，請接著傳補充說明（文字或語音都可以），打完傳出我合併這 ${batch.items.length} 則一起處理，不用重傳媒體。`);
         return;
       }
@@ -563,6 +631,7 @@ async function handleEvent(env, event, origin = "") {
         return;
       }
       await clearBatch(env, userId, batch.id);
+      await clearAwaiting(env, userId);
       if (mm[1] === "assistant") {
         await env.TASKS.delete(`lastmedia:${userId}`);
         await queueTask(env, userId,
@@ -615,11 +684,15 @@ async function handleEvent(env, event, origin = "") {
     // 清除目前話題：「新話題」單獨傳清除並回覆；「新話題：…」清除後照常處理後段。
     if (msg.type === "text" && /^(新話題|清除話題|換話題)\s*[:：]?\s*$/.test(msg.text.trim())) {
       await clearTopic(env, userId);
-      await sendText(env, event.replyToken, userId, "已清除目前話題，下一則從新話題開始。");
+      const cancelled = await clearAwaiting(env, userId);
+      await sendText(env, event.replyToken, userId, cancelled
+        ? "已清除目前話題，下一則從新話題開始。\n等待中的問題也一併取消，原任務不再等回覆；需要時重新交辦即可。"
+        : "已清除目前話題，下一則從新話題開始。");
       return;
     }
     if (msg.type === "text" && /^(新話題|清除話題|換話題)\s*[:：]/.test(msg.text.trim())) {
       await clearTopic(env, userId);
+      await clearAwaiting(env, userId);
       msg.text = msg.text.trim().replace(/^(新話題|清除話題|換話題)\s*[:：]\s*/, "");
     }
     // 圖文選單快捷鍵：半成品文字先記待補意圖，不進佇列；固定回覆不經 Gemini，避免即時層編造用法。
@@ -630,6 +703,7 @@ async function handleEvent(env, event, origin = "") {
     }
     if (msg.type === "text" && SHORTCUT_PENDING[msg.text.trim()] && env.TASKS) {
       const shortcut = SHORTCUT_PENDING[msg.text.trim()];
+      await clearAwaiting(env, userId); // 明確新任務意圖，等待中的問題取消不誤吞
       await env.TASKS.put(`pending:${userId}`, JSON.stringify({
         prefix: shortcut.prefix, receivedAt: new Date().toISOString(),
       }), { expirationTtl: PENDING_TTL_SECONDS });
@@ -644,6 +718,7 @@ async function handleEvent(env, event, origin = "") {
         await env.TASKS.delete(`pending:${userId}`);
       } else if (pendingRaw) {
         await env.TASKS.delete(`pending:${userId}`);
+        await clearAwaiting(env, userId);
         const pending = JSON.parse(pendingRaw);
         const isMedia = ["image", "audio", "video", "file"].includes(msg.type);
         let attachedMedia = null;
@@ -673,6 +748,14 @@ async function handleEvent(env, event, origin = "") {
       }
     }
 
+    // 接續回覆：有等待中的問題時，下一則文字/語音整批接回原任務續辦（優先於話題接續與 Gemini）；
+    // 明確新任務「任務：…」不誤吞，清除等待照原分流。使用說明/快捷鍵已在上方處理，不吃回覆。
+    if (env.TASKS && msg.type === "text" && /^(assistant|任務|辦事)\s*[:：]/i.test(msg.text.trim())) {
+      await clearAwaiting(env, userId);
+    } else if (env.TASKS && (msg.type === "text" || msg.type === "audio")) {
+      if (await consumeAwaitingReply(env, event.replyToken, userId, msg)) return;
+    }
+
     // 批次等待中：文字補充（收集/已跳卡/已選補充）合併全部；語音補充只在已選「我要補充說明」時合併，
     // 否則語音本身是批次的一則，繼續收集。例外：完整「任務：…」照辦事分流，附上整批進佇列；
     // 補充本身是辦事指令/私人脈絡需求（記帳/查信/行事曆/提醒/寄信/付款/刪除等）也整批進佇列，
@@ -682,6 +765,7 @@ async function handleEvent(env, event, origin = "") {
       if (batch) {
         if (msg.type === "text" && (await claimOnce(env, `claim:${batch.id}`))) {
           await clearBatch(env, userId, batch.id);
+          await clearAwaiting(env, userId);
           if (isTaskSupplement(msg.text)) {
             await env.TASKS.delete(`lastmedia:${userId}`);
             await queueTask(env, userId,
@@ -936,6 +1020,7 @@ export default {
       const raw = await env.TASKS.get(`task:${id}`);
       if (!raw) return Response.json({ ok: false, error: "task not found" }, { status: 404 });
       const task = JSON.parse(raw);
+      await removeAwaitingForTask(env, task.userId, id);
       task.status = "awaiting_approval";
       task.approvalSummary = stripMarkdown(summary).slice(0, 500);
       await env.TASKS.put(`task:${id}`, JSON.stringify(task));
@@ -954,6 +1039,45 @@ export default {
         }],
       });
       return Response.json({ ok: true });
+    }
+
+    // 助理 處理任務缺資訊、需要使用者補充：記錄等待回覆狀態（綁 userId＋原 task id＋問題）
+    // 並推播問題到 LINE；使用者直接回覆就接回原任務續辦（見 consumeAwaitingReply）。
+    // 先記錄再推播，推播失敗就回復原狀，避免使用者沒看到問題、下一則訊息被誤吞。
+    if (url.pathname === "/tasks/ask" && request.method === "POST") {
+      if (!require助理Auth(request, env)) return new Response("unauthorized", { status: 401 });
+      if (!env.TASKS) return Response.json({ ok: false, error: "queue not bound" }, { status: 503 });
+      const { id, question } = await request.json().catch(() => ({}));
+      if (!id || !question) return Response.json({ ok: false, error: "id and question required" }, { status: 400 });
+      const raw = await env.TASKS.get(`task:${id}`);
+      if (!raw) return Response.json({ ok: false, error: "task not found" }, { status: 404 });
+      const task = JSON.parse(raw);
+      const prevList = await getAwaiting(env, task.userId);
+      const others = prevList.filter((e) => e.taskId !== id);
+      const entry = {
+        taskId: id, question: stripMarkdown(question).slice(0, 1000),
+        originalText: task.text || "", askedAt: Date.now(),
+        attachedMedia: task.attachedMedia ?? null,
+        attachedMediaList: task.attachedMediaList ?? (task.attachedMedia ? [task.attachedMedia] : []),
+      };
+      const prevStatus = task.status;
+      task.status = "awaiting_reply";
+      task.question = entry.question;
+      task.askedAt = new Date(entry.askedAt).toISOString();
+      await env.TASKS.put(`task:${id}`, JSON.stringify(task));
+      await putAwaiting(env, task.userId, [...others, entry]);
+      try {
+        await pushText(env, task.userId,
+          `需要你補充：\n${entry.question}\n\n（直接在這裡回覆就可以，我會接回原任務續辦；2 小時內有效。要交代新任務請用「任務：」開頭或先傳「新話題」，這題就取消。${others.length ? `另有 ${others.length} 個較早的等待問題，會在這題之後接續回答。` : ""}）`);
+      } catch (err) {
+        task.status = prevStatus;
+        delete task.question; delete task.askedAt;
+        await env.TASKS.put(`task:${id}`, JSON.stringify(task));
+        await putAwaiting(env, task.userId, prevList);
+        console.error("tasks/ask push failed, rolled back", err?.message || err);
+        return Response.json({ ok: false, error: "push failed" }, { status: 502 });
+      }
+      return Response.json({ ok: true, waiting: others.length + 1 });
     }
 
     // 助理 推播任務進度（不刪任務）：處理中／卡在 app 核准時讓 LINE 端知道狀態。
@@ -979,6 +1103,7 @@ export default {
       const task = JSON.parse(raw);
       await pushText(env, task.userId, text); // 先推播成功，才刪任務，避免結果遺失
       await env.TASKS.delete(`task:${id}`);
+      await removeAwaitingForTask(env, task.userId, id);
       // 交 助理 的媒體任務完成後，答案回填目前話題，接續問帶得到前答。
       const items = task.attachedMediaList?.length ? task.attachedMediaList : (task.attachedMedia ? [task.attachedMedia] : []);
       if (items.length) await saveTopic(env, task.userId, items, task.text || "", stripMarkdown(text));
